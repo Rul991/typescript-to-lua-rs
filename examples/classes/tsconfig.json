@@ -1,0 +1,10 @@
+{
+  "compilerOptions": {
+    "outDir": "out",
+    "rootDir": "."
+  },
+  "tstl": {
+    "luaLibImport": "require-minimal",
+    "noHeader": true
+  }
+}

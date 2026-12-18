@@ -1,0 +1,18 @@
+tstl-rs
+=======
+
+This project is an independent Rust reimplementation of TypeScriptToLua.
+
+The embedded runtime library files under `runtime/lualib/` (including
+`lualib_bundle.lua`, individual feature modules and `lualib_module_info.json`)
+are taken from the TypeScriptToLua project:
+
+  https://github.com/TypeScriptToLua/TypeScriptToLua
+
+TypeScriptToLua is Copyright (c) TypeScriptToLua Contributors and is licensed
+under the MIT License (see LICENSE). The file `runtime/lualib/universal/Bitwise.lua`
+and the corresponding entries appended to the lualib bundle are additions of
+this Rust port, also licensed under MIT.
+
+The Rust source code in `src/` is an original implementation using the
+`oxc` TypeScript/JavaScript parser.

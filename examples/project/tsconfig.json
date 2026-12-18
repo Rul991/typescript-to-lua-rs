@@ -1,0 +1,7 @@
+{
+  "extends": "./configs/base.json",
+  "tstl": {
+    "luaLibImport": "require-minimal",
+    "noHeader": true
+  }
+}

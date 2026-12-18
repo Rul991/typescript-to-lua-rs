@@ -1,0 +1,14 @@
+{
+  // Shared build settings for the project example.
+  "compilerOptions": {
+    "rootDir": "../src",
+    "outDir": "../out",
+    "baseUrl": "../src",
+    "paths": {
+      "@lib/*": ["lib/*"]
+    },
+    "strict": true
+  },
+  "include": ["../src/**/*"],
+  "exclude": ["../src/excluded/**"]
+}
