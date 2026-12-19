@@ -389,8 +389,14 @@ impl LuaPrinter {
             Expr::Unary { op, expr } => {
                 self.out.push_str(op.symbol());
                 let needs_paren = Self::needs_parens(expr, Some(op.precedence()));
-                let negative_operand =
-                    *op == UnaryOp::Neg && matches!(expr.as_ref(), Expr::Number(n) if *n < 0.0);
+                let negative_operand = *op == UnaryOp::Neg
+                    && match expr.as_ref() {
+                        Expr::Unary {
+                            op: UnaryOp::Neg, ..
+                        } => true,
+                        Expr::Number(n) => *n < 0.0,
+                        _ => false,
+                    };
                 if needs_paren {
                     self.out.push('(');
                     self.print_expr(expr);
@@ -490,7 +496,7 @@ pub fn format_lua_number(value: f64) -> String {
     if value == 0.0 {
         return "0".to_string();
     }
-    if value.fract() == 0.0 && value.abs() < 1e15 {
+    if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0 {
         return format!("{}", value as i64);
     }
     let mut s = format!("{value}");
@@ -513,9 +519,9 @@ pub fn escape_lua_string(value: &str) -> String {
             '\x0b' => out.push_str("\\v"),
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
-            '\0' => out.push_str("\\0"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\{}", c as u32));
+            '\0' => out.push_str("\\000"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                out.push_str(&format!("\\{:03}", c as u32));
             }
             c => out.push(c),
         }

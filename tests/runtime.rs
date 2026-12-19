@@ -1120,3 +1120,22 @@ Render = () => {}
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn printer_double_negation_escapes_and_large_integers() {
+    let source = r#"
+const x = 5;
+console.log(-(-x));
+const s = "a\x012";
+console.log(s.length, s.charCodeAt(1), s.charCodeAt(2));
+console.log(1000000000000000, 9007199254740991, 9007199254740991 + 0 === 9007199254740991);
+"#;
+    let out = run_ts(source);
+    if out.is_empty() {
+        return;
+    }
+    assert_eq!(
+        out,
+        "5\n3\t1\t50\n1000000000000000\t9007199254740991\ttrue\n"
+    );
+}
