@@ -284,6 +284,7 @@ fn main() {
 
     let mut used_lualib_features = std::collections::BTreeSet::new();
     let mut first_output_dir: Option<std::path::PathBuf> = None;
+    let mut emitted_files: Vec<std::path::PathBuf> = Vec::new();
     for (file, source) in &file_sources {
         if file.to_string_lossy().ends_with(".d.ts") {
             continue;
@@ -307,6 +308,8 @@ fn main() {
                 if let Err(e) = std::fs::write(&out_path, result.code) {
                     eprintln!("error: cannot write {}: {e}", out_path.display());
                     had_error = true;
+                } else {
+                    emitted_files.push(out_path);
                 }
                 perf.add_duration("emit", emit_start.elapsed());
                 used_lualib_features.extend(result.lualib_features);
@@ -342,11 +345,17 @@ fn main() {
         if let Err(e) = std::fs::write(&bundle_path, bundle) {
             eprintln!("error: cannot write {}: {e}", bundle_path.display());
             had_error = true;
+        } else {
+            emitted_files.push(bundle_path);
         }
         perf.add_duration("emit", emit_start.elapsed());
     }
 
     perf.report();
+
+    for file in &emitted_files {
+        println!("{}", file.display());
+    }
 
     if had_error {
         std::process::exit(1);

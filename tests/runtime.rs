@@ -910,3 +910,163 @@ Update = (dt: number) => {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn this_void_index_ambient_with_index_source() {
+    let root = PathBuf::from(std::env::temp_dir()).join(format!(
+        "tstl-rs-index-ambient-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src/nvmod")).unwrap();
+
+    std::fs::write(
+        root.join("tsconfig.json"),
+        r#"{
+  "compilerOptions": {
+    "rootDir": "./src/nvmod",
+    "outDir": "./res/scripts",
+    "target": "ES2025",
+    "module": "CommonJS",
+    "noEmitOnError": true,
+  },
+  "include": [ "src/nvmod/**/*.ts" ],
+  "tstl": {
+    "luaTarget": "5.1",
+    "noHeader": true,
+    "luaLibImport": "require-minimal",
+  }
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/nvmod/keys.ts"),
+        "export const Key = { Escape: 27 };\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/nvmod/math.ts"),
+        "export interface vec2 { x: number; y: number }\nexport interface vec3 { x: number; y: number; z: number }\nexport interface vec4 { x: number; y: number; z: number; w: number }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/nvmod/index.d.ts"),
+        r#"declare type integer = number;
+
+declare type vec2 = import( "./math").vec2;
+declare type vec3 = import( "./math").vec3;
+declare type vec4 = import( "./math").vec4;
+
+declare let  Init: (this: void) => void;
+declare let Destroy: (this: void) => void;
+declare let Update: (this: void, dt: number) => void;
+declare let Render: (this: void) => void;
+
+declare type nvRenderTaskDef =
+{
+  shader: string,
+  tex0: string,
+  data: number[],
+  dataSize: integer,
+  indices: integer[],
+  indexCount: integer,
+  attr: [integer, integer, integer, integer]
+}
+
+declare namespace nvBind
+{
+  namespace engine
+  {
+    function close(this: void): void;
+    function keyPressed(this: void, key: integer): boolean;
+    function mousePressed(this: void, btn: integer): boolean;
+    function keyJustPressed(this: void, ): integer;
+    function mouseJustPressed(this: void, ): integer;
+    function lockCursor(this: void, lock: boolean): void;
+    function getCursorPos(this: void): vec2;
+  }
+
+  namespace world
+  {
+    function load(this: void, name: string): void;
+    function loadGLTF(this: void, name: string): void;
+    function unloadGLTF(this: void, name: string): void;
+    function loadSkeleton(this: void, name: string): integer;
+    function unloadSkeleton(this: void, id: integer): void;
+    function applySkeleton(this: void, id: integer, shader: string): void;
+    function animateSkeleton(this: void, id: integer, bone: integer, rotation: vec4): void;
+  }
+
+  namespace camera
+  {
+    function setView(this: void, pos: vec3, angle: vec3): void;
+    function newRenderTask(this: void): integer;
+    function deleteRenderTask(this: void, id: integer): void;
+    function updateRenderTask(this: void, id: integer, rt: nvRenderTaskDef): void;
+    function render(this: void, id: integer): void;
+    function renderText(this: void, id: integer, txt: string): vec2;
+  }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/nvmod/index.ts"),
+        r#"import {Key} from './keys'
+let S = {id: -1}
+Init = () => {
+  nvBind.world.load('world/main')
+}
+
+Destroy = () => {}
+Update = (dt: number) => {
+  if(nvBind.engine.keyPressed(Key.Escape)) {
+    nvBind.engine.close()
+  }
+}
+Render = () => {}
+"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_tstl");
+    let status = Command::new(bin)
+        .arg("-p")
+        .arg("tsconfig.json")
+        .current_dir(&root)
+        .output()
+        .expect("failed to run tstl binary");
+    assert!(
+        status.status.success(),
+        "tstl failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        stdout.lines().any(|line| line.ends_with("res/scripts/index.lua")),
+        "emitted file list is missing index.lua:\n{stdout}"
+    );
+
+    let code = std::fs::read_to_string(root.join("res/scripts/index.lua")).unwrap();
+    assert!(
+        !code.contains("Generated with TypeScriptToLua"),
+        "noHeader from tsconfig was not applied:\n{code}"
+    );
+    for expected in [
+        "nvBind.world.load(\"world/main\")",
+        "nvBind.engine.keyPressed(Key.Escape)",
+        "nvBind.engine.close()",
+    ] {
+        assert!(code.contains(expected), "missing `{expected}` in:\n{code}");
+    }
+    for bad in [
+        "nvBind.world:load",
+        "nvBind.engine:keyPressed",
+        "nvBind.engine:close",
+    ] {
+        assert!(!code.contains(bad), "unexpected colon call `{bad}` in:\n{code}");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
