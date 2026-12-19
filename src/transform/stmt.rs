@@ -2667,10 +2667,18 @@ impl<'a> super::Transform<'a> {
             if let Some(call) = extract_multi_call(arg) {
                 let values = self.transform_arguments(&call.arguments);
                 out.extend(std::mem::take(&mut self.preceding));
-                if self.try_closure_depth > 0 {
-                    let mut vals = vec![Expr::True];
-                    vals.extend(values);
-                    out.push(Stmt::Return(vals));
+                if let Some((flag, value_name)) = self.async_try_flags.last().cloned() {
+                    let payload = if values.len() == 1 {
+                        values.into_iter().next().unwrap()
+                    } else {
+                        pack_multi_return_values(values)
+                    };
+                    out.push(stmt_assign(Expr::ident(value_name), payload));
+                    out.push(stmt_assign(Expr::ident(flag), Expr::True));
+                    out.push(Stmt::Return(vec![]));
+                } else if self.try_closure_depth > 0 {
+                    let payload = pack_multi_return_values(values);
+                    out.push(Stmt::Return(vec![Expr::True, payload]));
                 } else if is_async {
                     let first = values.into_iter().next().unwrap_or(Expr::Nil);
                     out.push(Stmt::Return(vec![Expr::call_name(
@@ -2697,10 +2705,10 @@ impl<'a> super::Transform<'a> {
         });
 
         if let Some((flag, value_name)) = self.async_try_flags.last().cloned() {
-            out.push(stmt_assign(Expr::ident(flag.clone()), Expr::True));
             if let Some(value) = value {
                 out.push(stmt_assign(Expr::ident(value_name), value));
             }
+            out.push(stmt_assign(Expr::ident(flag.clone()), Expr::True));
             out.push(Stmt::Return(vec![]));
             return out;
         }
@@ -3803,19 +3811,50 @@ impl<'a> super::Transform<'a> {
         let in_try_closure = self.try_closure_depth > 0;
         let is_async = self.function_stack.last().is_some_and(|f| f.is_async);
         let return_cond = Expr::binary(Expr::ident(result.clone()), BinaryOp::Eq, Expr::True);
-        let return_stmt = if in_try_closure {
-            Stmt::Return(vec![Expr::True, Expr::ident(extra.clone())])
+        let return_body: Vec<Stmt> = if in_try_closure {
+            vec![Stmt::Return(vec![Expr::True, Expr::ident(extra.clone())])]
         } else if is_async {
-            Stmt::Return(vec![Expr::call_name(
+            vec![Stmt::Return(vec![Expr::call_name(
                 "____awaiter_resolve",
                 vec![Expr::Nil, Expr::ident(extra.clone())],
-            )])
+            )])]
         } else {
-            Stmt::Return(vec![Expr::ident(extra)])
+            let extra_expr = || Expr::ident(extra.clone());
+            let is_table = Expr::binary(
+                Expr::call_name("type", vec![extra_expr()]),
+                BinaryOp::Eq,
+                Expr::String("table".to_string()),
+            );
+            let has_marker = Expr::binary(
+                Expr::call_name(
+                    "rawget",
+                    vec![
+                        extra_expr(),
+                        Expr::String(MULTI_RETURN_MARKER.to_string()),
+                    ],
+                ),
+                BinaryOp::Neq,
+                Expr::Nil,
+            );
+            let unpack = self.lualib_call(
+                "Unpack",
+                vec![
+                    extra_expr(),
+                    Expr::Number(1.0),
+                    Expr::field(extra_expr(), "n"),
+                ],
+            );
+            vec![Stmt::If {
+                cond: Expr::binary(is_table, BinaryOp::And, has_marker),
+                then_body: vec![Stmt::Return(vec![unpack])],
+                else_body: Some(Box::new(ElseBranch::Block(vec![Stmt::Return(vec![
+                    extra_expr(),
+                ])]))),
+            }]
         };
         out.push(Stmt::If {
             cond: return_cond,
-            then_body: vec![return_stmt],
+            then_body: return_body,
             else_body: None,
         });
         self.emit_try_control_flow_checks(&mut out);
@@ -4189,6 +4228,33 @@ fn collect_loop_flags(stmts: &[Statement]) -> Vec<String> {
         walk(stmt, &mut out);
     }
     out
+}
+
+const MULTI_RETURN_MARKER: &str = "____tstl_multi_return";
+
+fn pack_multi_return_values(values: Vec<Expr>) -> Expr {
+    let count = values.len();
+    let mut fields = vec![
+        TableField {
+            key: Some(Expr::String(MULTI_RETURN_MARKER.to_string())),
+            value: Expr::True,
+        },
+        TableField {
+            key: Some(Expr::String("n".to_string())),
+            value: Expr::Number(count as f64),
+        },
+    ];
+    for (i, value) in values.into_iter().enumerate() {
+        let value = if i + 1 == count
+            && matches!(value, Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Vararg)
+        {
+            Expr::Paren(Box::new(value))
+        } else {
+            value
+        };
+        fields.push(TableField { key: None, value });
+    }
+    Expr::table(fields)
 }
 
 fn extract_multi_call<'a>(expr: &'a Expression<'a>) -> Option<&'a CallExpression<'a>> {

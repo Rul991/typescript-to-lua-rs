@@ -1215,3 +1215,52 @@ console.log(res, sc);
         "7\t7\t1\n8\t7\t2\n30\t3\n2\t2\t1\nok\t6\nk\t7\nOK\t3\nOK\t4\nab\tA\tB\nab\tA\tB\nb\t2\nb\t2\n"
     );
 }
+
+#[test]
+fn async_try_return_evaluation_and_multi_return_bubbling() {
+    let source = r#"
+declare const $multi: any;
+declare type LuaMultiReturn<T> = T;
+async function atry_reject() {
+  try { return await Promise.reject("bad"); }
+  catch(e) { console.log("caught", e); }
+  console.log("after");
+  return 5;
+}
+async function atry_ok() {
+  try { return await Promise.resolve(7); }
+  catch(e) { console.log("no", e); }
+  return 9;
+}
+function single(): number {
+  try { return 3; } catch(e) { return 4; }
+}
+function m1(): LuaMultiReturn<[number, number]> {
+  try { return $multi(1, 2); } catch(e) { return $multi(3, 4); }
+}
+function m2(): LuaMultiReturn<[string, number]> {
+  try { return $multi("a", 2); } finally { console.log("fin"); }
+}
+function m3(): LuaMultiReturn<[number, number]> {
+  try { try { return $multi(8, 9); } finally { console.log("inner"); } } catch(e) { return $multi(0, 0); } finally { console.log("outer"); }
+}
+function mcatch(): LuaMultiReturn<[number, number]> {
+  try { throw "err"; } catch(e) { return $multi(5, 6); }
+}
+console.log(single());
+console.log(m1());
+console.log(m2());
+console.log(m3());
+console.log(mcatch());
+atry_reject().then(v => console.log("res", v));
+atry_ok().then(v => console.log("ok", v));
+"#;
+    let out = run_ts(source);
+    if out.is_empty() {
+        return;
+    }
+    assert_eq!(
+        out,
+        "3\n1\t2\nfin\na\t2\ninner\nouter\n8\t9\n5\t6\ncaught\tbad\nafter\nres\t5\nok\t7\n"
+    );
+}
