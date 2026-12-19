@@ -1139,3 +1139,79 @@ console.log(1000000000000000, 9007199254740991, 9007199254740991 + 0 === 9007199
         "5\n3\t1\t50\n1000000000000000\t9007199254740991\ttrue\n"
     );
 }
+
+#[test]
+fn side_effect_order_assignments_switch_and_destructuring() {
+    let source = r#"
+let n = 0;
+function f() { n++; return 7; }
+const o: any = {};
+const x = (o.a = f());
+console.log(x, o.a, n);
+console.log((o.b = f()) + 1, o.b, n);
+function ret() { n++; const q: any = {}; return (q.v = n * 10); }
+console.log(ret(), n);
+const arr: any = [1, 2, 3];
+let m = 0;
+function fl() { m++; return 2; }
+const y = (arr.length = fl());
+console.log(y, arr.length, m);
+
+let log = "";
+const arr2 = [1];
+function key(): number { log += "k"; return 0; }
+(log += "o", arr2)[key()] += 5;
+console.log(log, arr2[0]);
+log = "";
+arr2[key()]++;
+console.log(log, arr2[0]);
+log = "";
+const obj: any = { v: 1 };
+function objKey(): string { log += "K"; return "v"; }
+(log += "O", obj)[objKey()] += 2;
+console.log(log, obj.v);
+log = "";
+(log += "O", obj)[objKey()]++;
+console.log(log, obj.v);
+
+let order = "";
+const src: any = { a: "A", b: "B" };
+const { [(order += "a", "a")]: va, [(order += "b", "b")]: vb } = src;
+console.log(order, va, vb);
+order = "";
+const dst: any = {};
+({ [(order += "a", "a")]: dst.a, [(order += "b", "b")]: dst.b } = src);
+console.log(order, dst.a, dst.b);
+
+let sc = 0;
+function side(): any { sc++; return { v: sc }; }
+let res = "";
+switch (2) {
+  case side()?.v:
+    res += "a"; break;
+  case side()?.v:
+    res += "b"; break;
+  case side()?.v:
+    res += "c"; break;
+  default:
+    res += "d";
+}
+console.log(res, sc);
+sc = 0; res = "";
+switch (2) {
+  case side()?.v + 5:
+    res += "a"; break;
+  case side()?.v:
+    res += "b"; break;
+}
+console.log(res, sc);
+"#;
+    let out = run_ts(source);
+    if out.is_empty() {
+        return;
+    }
+    assert_eq!(
+        out,
+        "7\t7\t1\n8\t7\t2\n30\t3\n2\t2\t1\nok\t6\nk\t7\nOK\t3\nOK\t4\nab\tA\tB\nab\tA\tB\nb\t2\nb\t2\n"
+    );
+}

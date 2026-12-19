@@ -2325,10 +2325,13 @@ impl<'a> super::Transform<'a> {
                     .is_some_and(|c| self.class_accessor_has(c, name))
                 {
                     let base = self.transform_super_expr();
-                    let (pre, right_val) = self.capture(|ctx| {
+                    let (mut pre, mut right_val) = self.capture(|ctx| {
                         ctx.transform_expression_with_self_void(right, expected_self_void)
                     });
-                    self.add_preceding_all(pre);
+                    self.add_preceding_all(std::mem::take(&mut pre));
+                    if expression_result && !is_stable_expr(&right_val) {
+                        right_val = self.move_to_temp(right_val, "assigned", false);
+                    }
                     let call = self.lualib_call(
                         "DescriptorSet",
                         vec![
@@ -2339,7 +2342,14 @@ impl<'a> super::Transform<'a> {
                         ],
                     );
                     self.add_preceding(stmt_expr(call));
-                    return (Vec::new(), right_val);
+                    return (
+                        Vec::new(),
+                        if expression_result {
+                            right_val
+                        } else {
+                            Expr::Nil
+                        },
+                    );
                 }
             }
         }
@@ -2347,7 +2357,7 @@ impl<'a> super::Transform<'a> {
         self.add_preceding_all(std::mem::take(&mut target_parts.pre));
 
         // Transform right side, preserving order for member targets.
-        let (mut right_pre, right_val) = self.capture(|ctx| {
+        let (mut right_pre, mut right_val) = self.capture(|ctx| {
             ctx.transform_expression_with_self_void(right, expected_self_void)
         });
         let target_expr = match &mut target_parts.target {
@@ -2364,26 +2374,41 @@ impl<'a> super::Transform<'a> {
             } => {
                 if *is_array_length {
                     self.use_feature("ArraySetLength");
+                    if !right_pre.is_empty() && !is_stable_expr(object) {
+                        let old_obj = object.clone();
+                        *object = self.move_to_temp(old_obj, "obj", false);
+                    }
                     self.add_preceding_all(right_pre);
+                    if expression_result && !is_stable_expr(&right_val) {
+                        right_val = self.move_to_temp(right_val, "assigned", false);
+                    }
                     let call = Expr::call_name(
                         "__TS__ArraySetLength",
                         vec![object.clone(), right_val.clone()],
                     );
                     self.add_preceding(stmt_expr(call));
-                    return (Vec::new(), right_val);
+                    return (
+                        Vec::new(),
+                        if expression_result {
+                            right_val
+                        } else {
+                            Expr::Nil
+                        },
+                    );
                 }
-                if !right_pre.is_empty() || !key_pre.is_empty() {
+                let need_cache = !right_pre.is_empty() || !key_pre.is_empty();
+                if need_cache {
                     let force = !is_stable_expr(object);
                     let old_obj = object.clone();
                     *object = self.move_to_temp(old_obj, "obj", force);
-                    if !matches!(key, Expr::String(_)) {
-                        let old_key = key.clone();
-                        let key_force = !is_stable_expr(&old_key);
-                        *key = self.move_to_temp(old_key, "key", key_force);
-                    }
                 }
                 let kpre = std::mem::take(key_pre);
                 self.add_preceding_all(kpre);
+                if need_cache && !matches!(key, Expr::String(_)) {
+                    let old_key = key.clone();
+                    let key_force = !is_stable_expr(&old_key);
+                    *key = self.move_to_temp(old_key, "key", key_force);
+                }
                 self.add_preceding_all(std::mem::take(&mut right_pre));
                 let _ = object_ast_ty;
                 Expr::index(object.clone(), key.clone())
@@ -2394,11 +2419,10 @@ impl<'a> super::Transform<'a> {
             match target_parts.target {
                 TargetKind::Identifier(_) => target_expr.clone(),
                 TargetKind::Member { .. } => {
-                    if is_stable_expr(&right_val) {
-                        right_val.clone()
-                    } else {
-                        self.move_to_temp(right_val.clone(), "assigned", false)
+                    if !is_stable_expr(&right_val) {
+                        right_val = self.move_to_temp(right_val, "assigned", false);
                     }
+                    right_val.clone()
                 }
             }
         } else {
@@ -2483,48 +2507,36 @@ impl<'a> super::Transform<'a> {
         is_postfix_update: bool,
         expression_result: bool,
     ) -> (Vec<Stmt>, Expr) {
-        // Materialize target object/key once.
-        let (pre, target_expr, need_old) = match &target {
-            LeftTarget::Identifier(name) => {
-                let expr = self.identifier_target_expr(name);
-                let need_old = is_postfix_update || expression_result;
-                (Vec::new(), expr, need_old)
-            }
+        // Materialize target object/key once, preserving evaluation order.
+        let target_expr = match &target {
+            LeftTarget::Identifier(name) => self.identifier_target_expr(name),
             LeftTarget::StaticMember { object, name } => {
-                let obj_ty = self.infer_expr_ty(object);
-                if obj_ty.is_array() && *name == "length" {
-                    // length compound is rare; treat as simple numeric read.
-                }
                 let (pre, obj) = self.capture(|ctx| ctx.transform_expression(object));
+                self.add_preceding_all(pre);
                 let force = !is_stable_expr(&obj);
                 let obj = self.move_to_temp(obj, "obj", force);
-                (pre, Expr::index(obj, Expr::String(name.to_string())), true)
+                Expr::index(obj, Expr::String(name.to_string()))
             }
             LeftTarget::ComputedMember { object, index } => {
                 let obj_ty = self.infer_expr_ty(object);
                 let (pre, obj) = self.capture(|ctx| ctx.transform_expression(object));
                 let (kpre, mut key) = self.capture(|ctx| ctx.transform_expression(index));
+                self.add_preceding_all(pre);
                 let obj_temp = self.move_to_temp(obj, "obj", true);
+                self.add_preceding_all(kpre);
                 if self.is_array_index(&obj_ty, index) {
                     key = self.add_one(key);
                 }
                 let key = self.move_to_temp(key, "key", true);
-                let mut pre = pre;
-                pre.extend(kpre);
-                (pre, Expr::index(obj_temp, key), true)
+                Expr::index(obj_temp, key)
             }
             LeftTarget::PrivateField { object, name } => {
                 let (pre, obj) = self.capture(|ctx| ctx.transform_expression(object));
+                self.add_preceding_all(pre);
                 let obj = self.move_to_temp(obj, "obj", true);
-                (
-                    pre,
-                    Expr::index(obj, Expr::String(format!("____private_{name}"))),
-                    true,
-                )
+                Expr::index(obj, Expr::String(format!("____private_{name}")))
             }
         };
-        let _ = need_old;
-        self.add_preceding_all(pre);
 
         let (right_pre, right_val) = self.capture(|ctx| ctx.transform_expression(right));
 
@@ -2686,13 +2698,13 @@ impl<'a> super::Transform<'a> {
                 let obj_ty = self.infer_expr_ty(&m.object);
                 let (pre, obj) = self.capture(|ctx| ctx.transform_expression(&m.object));
                 let (kpre, mut key) = self.capture(|ctx| ctx.transform_expression(&m.expression));
+                self.add_preceding_all(pre);
                 let obj = self.move_to_temp(obj, "obj", true);
+                self.add_preceding_all(kpre);
                 if self.is_array_index(&obj_ty, &m.expression) {
                     key = self.add_one(key);
                 }
                 let key = self.move_to_temp(key, "key", true);
-                self.add_preceding_all(pre);
-                self.add_preceding_all(kpre);
                 Expr::index(obj, key)
             }
             SimpleAssignmentTarget::PrivateFieldExpression(m) => {
@@ -2754,6 +2766,21 @@ impl<'a> super::Transform<'a> {
     // Destructuring assignment (to existing targets)
     // -----------------------------------------------------------------------
 
+    fn temp_into(
+        &mut self,
+        out: &mut Vec<Stmt>,
+        expr: Expr,
+        hint: &str,
+        force: bool,
+    ) -> Expr {
+        if !force && is_stable_expr(&expr) {
+            return expr;
+        }
+        let temp = self.temp_name(hint);
+        out.push(stmt_local(temp.clone(), Some(expr)));
+        Expr::ident(temp)
+    }
+
     pub fn transform_destructuring_assignment_target(
         &mut self,
         target: &'a AssignmentTarget<'a>,
@@ -2790,7 +2817,7 @@ impl<'a> super::Transform<'a> {
                             });
                             let value = Expr::index(root.clone(), Expr::String(name.to_string()));
                             let value = if let Some(init) = &p.init {
-                                self.default_value_if_nil(value, init)
+                                self.default_value_if_nil_into(value, init, out)
                             } else {
                                 value
                             };
@@ -2804,7 +2831,10 @@ impl<'a> super::Transform<'a> {
                         AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
                             let key_expr = if p.computed {
                                 if let Some(expr) = p.name.as_expression() {
-                                    self.transform_expression(expr)
+                                    let (pre, key) =
+                                        self.capture(|ctx| ctx.transform_expression(expr));
+                                    out.extend(pre);
+                                    key
                                 } else {
                                     Expr::Nil
                                 }
@@ -2831,9 +2861,7 @@ impl<'a> super::Transform<'a> {
                 }
             }
             other => {
-                let value = Expr::Nil;
                 let _ = other;
-                let _ = value;
             }
         }
     }
@@ -2846,7 +2874,7 @@ impl<'a> super::Transform<'a> {
     ) {
         match elem {
             AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
-                let value = self.default_value_if_nil(value, &d.init);
+                let value = self.default_value_if_nil_into(value, &d.init, out);
                 let stmts = self.assign_target_value(&d.binding, value);
                 out.extend(stmts);
             }
@@ -2868,13 +2896,18 @@ impl<'a> super::Transform<'a> {
         self.assign_destructure_elem(elem, value, out);
     }
 
-    fn default_value_if_nil(&mut self, value: Expr, init: &'a Expression<'a>) -> Expr {
+    fn default_value_if_nil_into(
+        &mut self,
+        value: Expr,
+        init: &'a Expression<'a>,
+        out: &mut Vec<Stmt>,
+    ) -> Expr {
         let temp = self.temp_name("default");
-        self.add_preceding(stmt_local(temp.clone(), Some(value)));
+        out.push(stmt_local(temp.clone(), Some(value)));
         let (pre, default_val) = self.capture(|ctx| ctx.transform_expression(init));
         let mut body = pre;
         body.push(stmt_assign(Expr::ident(temp.clone()), default_val));
-        self.add_preceding(Stmt::If {
+        out.push(Stmt::If {
             cond: Expr::binary(Expr::ident(temp.clone()), BinaryOp::Eq, Expr::Nil),
             then_body: body,
             else_body: None,
@@ -2896,9 +2929,9 @@ impl<'a> super::Transform<'a> {
             }
             AssignmentTarget::StaticMemberExpression(m) => {
                 let (pre, obj) = self.capture(|ctx| ctx.transform_expression(&m.object));
-                let force = !is_stable_expr(&obj);
-                let obj = self.move_to_temp(obj, "obj", force);
                 let mut stmts = pre;
+                let force = !is_stable_expr(&obj);
+                let obj = self.temp_into(&mut stmts, obj, "obj", force);
                 stmts.push(stmt_assign(
                     Expr::index(obj, Expr::String(m.property.name.to_string())),
                     value,
@@ -2909,20 +2942,20 @@ impl<'a> super::Transform<'a> {
                 let obj_ty = self.infer_expr_ty(&m.object);
                 let (pre, obj) = self.capture(|ctx| ctx.transform_expression(&m.object));
                 let (kpre, mut key) = self.capture(|ctx| ctx.transform_expression(&m.expression));
-                let obj = self.move_to_temp(obj, "obj", true);
+                let mut stmts = pre;
+                let obj = self.temp_into(&mut stmts, obj, "obj", true);
+                stmts.extend(kpre);
                 if self.is_array_index(&obj_ty, &m.expression) {
                     key = self.add_one(key);
                 }
-                let key = self.move_to_temp(key, "key", true);
-                let mut stmts = pre;
-                stmts.extend(kpre);
+                let key = self.temp_into(&mut stmts, key, "key", true);
                 stmts.push(stmt_assign(Expr::index(obj, key), value));
                 stmts
             }
             AssignmentTarget::PrivateFieldExpression(m) => {
                 let (pre, obj) = self.capture(|ctx| ctx.transform_expression(&m.object));
-                let obj = self.move_to_temp(obj, "obj", true);
                 let mut stmts = pre;
+                let obj = self.temp_into(&mut stmts, obj, "obj", true);
                 stmts.push(stmt_assign(
                     Expr::index(obj, Expr::String(format!("____private_{}", m.field.name))),
                     value,

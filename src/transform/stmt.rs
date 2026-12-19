@@ -1885,7 +1885,10 @@ impl<'a> super::Transform<'a> {
                 for prop in &obj.properties {
                     let key = if prop.computed {
                         if let Some(expr) = prop.key.as_expression() {
-                            self.transform_expression(expr)
+                            let (pre, key) =
+                                self.capture(|ctx| ctx.transform_expression(expr));
+                            out.extend(pre);
+                            key
                         } else {
                             Expr::Nil
                         }
@@ -1968,7 +1971,10 @@ impl<'a> super::Transform<'a> {
                 for prop in &obj.properties {
                     let key = if prop.computed {
                         if let Some(expr) = prop.key.as_expression() {
-                            self.transform_expression(expr)
+                            let (pre, key) =
+                                self.capture(|ctx| ctx.transform_expression(expr));
+                            out.extend(pre);
+                            key
                         } else {
                             Expr::Nil
                         }
@@ -3429,49 +3435,47 @@ impl<'a> super::Transform<'a> {
         let no_match = clauses.len() as f64 + 1.0;
         out.push(stmt_local(start_temp.clone(), Some(Expr::Number(no_match))));
 
-        // Build if/elseif chain assigning the start index.
-        let mut tests: Vec<(Expr, usize)> = Vec::new();
+        // Evaluate case expressions lazily, in source order, until one matches.
+        let unmatched = || {
+            Expr::binary(
+                Expr::ident(start_temp.clone()),
+                BinaryOp::Eq,
+                Expr::Number(no_match),
+            )
+        };
         for (i, case) in clauses.iter().enumerate() {
             if let Some(test) = &case.test {
                 let (test_pre, test_expr) = self.capture(|ctx| ctx.transform_expression(test));
-                if !test_pre.is_empty() {
-                    // Evaluate case expressions with preceding statements before the chain.
-                    // This preserves most behavior; side-effecting case labels are rare.
-                    out.extend(test_pre);
-                }
-                tests.push((test_expr, i));
+                let cond = Expr::binary(
+                    Expr::ident(switch_temp.clone()),
+                    BinaryOp::Eq,
+                    test_expr,
+                );
+                let mut body = test_pre;
+                body.push(Stmt::If {
+                    cond,
+                    then_body: vec![stmt_assign(
+                        Expr::ident(start_temp.clone()),
+                        Expr::Number((i + 1) as f64),
+                    )],
+                    else_body: None,
+                });
+                out.push(Stmt::If {
+                    cond: unmatched(),
+                    then_body: body,
+                    else_body: None,
+                });
             }
         }
-        let default_assign = default_index.map(|idx| {
-            stmt_assign(
-                Expr::ident(start_temp.clone()),
-                Expr::Number((idx + 1) as f64),
-            )
-        });
-        let mut chain: Option<Stmt> = None;
-        for (test_expr, i) in tests.into_iter().rev() {
-            let cond = Expr::binary(Expr::ident(switch_temp.clone()), BinaryOp::Eq, test_expr);
-            let then_body = vec![stmt_assign(
-                Expr::ident(start_temp.clone()),
-                Expr::Number((i + 1) as f64),
-            )];
-            let else_branch = if let Some(next) = chain {
-                Some(Box::new(ElseBranch::If(Box::new(next))))
-            } else {
-                default_assign
-                    .clone()
-                    .map(|assign| Box::new(ElseBranch::Block(vec![assign])))
-            };
-            chain = Some(Stmt::If {
-                cond,
-                then_body,
-                else_body: else_branch,
+        if let Some(idx) = default_index {
+            out.push(Stmt::If {
+                cond: unmatched(),
+                then_body: vec![stmt_assign(
+                    Expr::ident(start_temp.clone()),
+                    Expr::Number((idx + 1) as f64),
+                )],
+                else_body: None,
             });
-        }
-        if let Some(stmt_chain) = chain {
-            out.push(stmt_chain);
-        } else if let Some(assign) = default_assign {
-            out.push(assign);
         }
 
         // Predeclare locals across all clauses (shared switch scope).
