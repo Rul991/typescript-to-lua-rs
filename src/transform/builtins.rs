@@ -118,9 +118,39 @@ impl<'a> super::Transform<'a> {
                 Some(Expr::call_name("tostring", vec![arg]))
             }
             "Boolean" => {
+                if call.arguments.is_empty() {
+                    return Some(Expr::False);
+                }
                 let args = self.transform_arguments(&call.arguments);
                 let arg = args.into_iter().next().unwrap_or(Expr::False);
-                Some(Expr::unary(UnaryOp::Not, Expr::unary(UnaryOp::Not, arg)))
+                let arg_ty = call
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .map(|e| self.infer_expr_ty(e))
+                    .unwrap_or(Ty::Unknown);
+                if matches!(arg_ty.strip_nullish(), Ty::Boolean) {
+                    return Some(Expr::unary(
+                        UnaryOp::Not,
+                        Expr::unary(UnaryOp::Not, arg),
+                    ));
+                }
+                let arg = self.move_to_temp(arg, "bool", true);
+                let falsy_parts = vec![
+                    Expr::binary(arg.clone(), BinaryOp::Eq, Expr::Nil),
+                    Expr::binary(arg.clone(), BinaryOp::Eq, Expr::False),
+                    Expr::binary(arg.clone(), BinaryOp::Eq, Expr::Number(0.0)),
+                    Expr::binary(arg.clone(), BinaryOp::Eq, Expr::String(String::new())),
+                    Expr::binary(arg.clone(), BinaryOp::Neq, arg),
+                ];
+                let falsy = falsy_parts
+                    .into_iter()
+                    .reduce(|left, right| Expr::binary(left, BinaryOp::Or, right))
+                    .unwrap();
+                Some(Expr::unary(
+                    UnaryOp::Not,
+                    Expr::Paren(Box::new(falsy)),
+                ))
             }
             "Symbol" => {
                 let args = self.transform_arguments(&call.arguments);
@@ -179,10 +209,11 @@ impl<'a> super::Transform<'a> {
         if !matches!(name, "log" | "info" | "warn" | "error" | "assert" | "trace") {
             return None;
         }
-        // Check for printf-style string first argument.
+        // Check for printf-style format argument (condition is first for assert).
+        let format_index = if name == "assert" { 1 } else { 0 };
         let has_format = call
             .arguments
-            .first()
+            .get(format_index)
             .and_then(|a| a.as_expression())
             .is_some_and(|e| matches!(e, Expression::StringLiteral(s) if s.value.contains('%')));
         let args = self.transform_arguments(&call.arguments);

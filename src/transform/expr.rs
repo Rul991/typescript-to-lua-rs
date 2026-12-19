@@ -1595,6 +1595,7 @@ impl<'a> super::Transform<'a> {
             }
         }
         let obj_ty = self.infer_expr_ty(&member.object);
+        let index_is_num = self.infer_expr_ty(&member.expression).is_number();
         let (table_pre, table) = self.capture(|ctx| ctx.transform_expression(&member.object));
         let (key_pre, mut key) = self.capture(|ctx| ctx.transform_expression(&member.expression));
         self.add_preceding_all(table_pre);
@@ -1605,7 +1606,7 @@ impl<'a> super::Transform<'a> {
             if self.is_array_index(&obj_ty, &member.expression) {
                 key = self.add_one(key);
             }
-            if obj_ty.is_string() {
+            if obj_ty.is_string() && index_is_num {
                 let access = self.lualib_call("StringAccess", vec![table, key]);
                 return (access, None);
             }
@@ -1619,7 +1620,7 @@ impl<'a> super::Transform<'a> {
         if self.is_array_index(&obj_ty, &member.expression) {
             key = self.add_one(key);
         }
-        if obj_ty.is_string() {
+        if obj_ty.is_string() && index_is_num {
             let access = self.lualib_call("StringAccess", vec![table, key]);
             return (access, None);
         }

@@ -1624,3 +1624,93 @@ console.log(add(), new C().m());
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn builtins_console_assert_string_access_custom_name_and_boolean() {
+    let source = r#"
+try { console.assert(false, "bad %d", 5); } catch (e: any) { console.log("assert", e); }
+console.assert(true, "ok %d", 1);
+const s: string = "abc";
+console.log(s["length" as any], s["1" as any], s[1 as any], s.length);
+class C {
+  /** @customName luaX */
+  x: number = 5;
+}
+const a = new C();
+a.x = 7;
+console.log(a.x, (a as any).luaX);
+console.log(Boolean(0), Boolean(""), Boolean(NaN), Boolean(false), Boolean(null), Boolean(undefined), Boolean(1), Boolean("x"), Boolean([]), Boolean({}));
+let calls = 0;
+function side(this: void) { calls++; return 0; }
+console.log(Boolean(side()), calls);
+"#;
+    let out = run_ts(source);
+    if out.is_empty() {
+        return;
+    }
+    let mut lines = out.lines();
+    let first = lines.next().unwrap();
+    assert!(first.starts_with("assert\t"), "{first}");
+    assert!(first.contains("bad 5"), "{first}");
+    assert!(!first.contains("bad %d"), "{first}");
+    let rest: Vec<&str> = lines.collect();
+    assert_eq!(
+        rest.join("\n"),
+        "nil\tnil\tb\t3\n7\tnil\nfalse\tfalse\tfalse\tfalse\tfalse\tfalse\ttrue\ttrue\ttrue\ttrue\nfalse\t1"
+    );
+}
+
+#[test]
+fn luajit_target_uses_goto_for_continue() {
+    let source = r#"
+const out: string[] = [];
+for (let i = 0; i < 3; i++) {
+  switch (i) {
+    case 1: continue;
+    default: out.push("x" + i);
+  }
+  out.push("after" + i);
+}
+console.log(out.join(","));
+"#;
+    let options = CompilerOptions {
+        no_header: true,
+        lua_lib_import: LuaLibImportKind::Inline,
+        lua_target: tstl_rs::LuaTarget::LuaJit,
+        ..Default::default()
+    };
+    let result = transpile_source(source, "main.ts", &options).expect("transpile failed");
+    assert!(
+        result.code.contains("goto __continue"),
+        "LuaJIT target should use goto:\n{}",
+        result.code
+    );
+    if Command::new("luajit").arg("-v").output().is_err() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "tstl-rs-luajit-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("main.lua");
+    std::fs::write(&file, &result.code).unwrap();
+    let output = Command::new("luajit")
+        .arg(&file)
+        .current_dir(&dir)
+        .output()
+        .expect("failed to run luajit");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        output.status.success(),
+        "luajit failed: {}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        result.code
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "x0,after0,x2,after2\n"
+    );
+}

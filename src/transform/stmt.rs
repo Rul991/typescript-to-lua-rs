@@ -971,14 +971,6 @@ impl<'a> super::Transform<'a> {
                         }
                     }
                 }
-                ClassElement::PropertyDefinition(p) => {
-                    let ann = self.annotations_before(p.span.start);
-                    if let Some(custom) = ann.custom_name {
-                        if let Some(name) = static_property_name_string(&p.key) {
-                            self.custom_property_names.insert(name, custom);
-                        }
-                    }
-                }
                 _ => {}
             }
         }
@@ -2859,7 +2851,11 @@ impl<'a> super::Transform<'a> {
         let target = self.options.lua_target;
         match target {
             LuaTarget::Luau => vec![Stmt::Continue],
-            LuaTarget::Lua52 | LuaTarget::Lua53 | LuaTarget::Lua54 | LuaTarget::Lua55 => {
+            LuaTarget::Lua52
+            | LuaTarget::Lua53
+            | LuaTarget::Lua54
+            | LuaTarget::Lua55
+            | LuaTarget::LuaJit => {
                 vec![Stmt::Goto(format!("__continue{loop_id}"))]
             }
             _ => {
@@ -2886,7 +2882,11 @@ impl<'a> super::Transform<'a> {
         let target = self.options.lua_target;
         match target {
             LuaTarget::Luau => vec![Stmt::Continue],
-            LuaTarget::Lua52 | LuaTarget::Lua53 | LuaTarget::Lua54 | LuaTarget::Lua55 => {
+            LuaTarget::Lua52
+            | LuaTarget::Lua53
+            | LuaTarget::Lua54
+            | LuaTarget::Lua55
+            | LuaTarget::LuaJit => {
                 vec![Stmt::Goto(format!("__continue{id}"))]
             }
             _ => {
@@ -3004,7 +3004,11 @@ impl<'a> super::Transform<'a> {
         let try_depth = self.try_closure_depth;
         let use_goto = matches!(
             self.options.lua_target,
-            LuaTarget::Lua52 | LuaTarget::Lua53 | LuaTarget::Lua54 | LuaTarget::Lua55
+            LuaTarget::Lua52
+                | LuaTarget::Lua53
+                | LuaTarget::Lua54
+                | LuaTarget::Lua55
+                | LuaTarget::LuaJit
         );
         self.loop_stack.push(super::LoopCtx {
             id,
