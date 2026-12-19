@@ -1674,15 +1674,21 @@ impl<'a> super::Transform<'a> {
         kind: VariableDeclarationKind,
         out: &mut Vec<Stmt>,
     ) {
-        let ty = self
-            .parse_type_annotation(&decl.id.type_annotation)
-            .or_else_infer(|| decl.init.as_ref().map(|i| self.infer_expr_ty(i)));
+        let declared_ty = self.parse_type_annotation(&decl.id.type_annotation);
+        let expected_self_void = if decl.id.type_annotation.is_some() {
+            declared_ty.function_self_void()
+        } else {
+            None
+        };
+        let ty = declared_ty.or_else_infer(|| decl.init.as_ref().map(|i| self.infer_expr_ty(i)));
 
         if let BindingPatternKind::BindingIdentifier(id) = &decl.id.kind {
             let name = id.name.to_string();
             // Register/update type info.
             if let Some(init) = &decl.init {
-                let (pre, value) = self.capture(|ctx| ctx.transform_expression(init));
+                let (pre, value) = self.capture(|ctx| {
+                    ctx.transform_expression_with_self_void(init, expected_self_void)
+                });
                 out.extend(pre);
                 if self.is_name_predeclared_or_special(&name) {
                     let target = self.identifier_expr_public(&name);
@@ -1733,7 +1739,9 @@ impl<'a> super::Transform<'a> {
             .as_ref()
             .is_some_and(|init| matches!(self.infer_expr_ty(init), Ty::MultiReturn(_)));
         let mut root_value = if let Some(init) = &decl.init {
-            let (pre, value) = self.capture(|ctx| ctx.transform_expression(init));
+            let (pre, value) = self.capture(|ctx| {
+                ctx.transform_expression_with_self_void(init, expected_self_void)
+            });
             out.extend(pre);
             value
         } else {
@@ -2532,10 +2540,28 @@ impl<'a> super::Transform<'a> {
     }
 
     pub fn transform_function_expression(&mut self, f: &'a Function<'a>, _is_arrow: bool) -> Expr {
+        self.transform_function_expression_with_self_void(f, _is_arrow, None)
+    }
+
+    pub fn transform_function_expression_with_self_void(
+        &mut self,
+        f: &'a Function<'a>,
+        _is_arrow: bool,
+        context_self_void: Option<bool>,
+    ) -> Expr {
         let Some(body) = &f.body else {
             return Expr::Nil;
         };
         let annotations = self.annotations_before(f.span.start);
+        // Contextual `this: void` applies only when the function expression does
+        // not declare its own `this` parameter.
+        let force_self = if f.this_param.is_some() {
+            None
+        } else if context_self_void == Some(true) {
+            Some(false)
+        } else {
+            None
+        };
         // Named function expressions: support self-reference via a temp local.
         if let Some(id) = &f.id {
             let original = id.name.to_string();
@@ -2560,7 +2586,7 @@ impl<'a> super::Transform<'a> {
                 f.r#async,
                 f.generator,
                 false,
-                None,
+                force_self,
                 f.return_type.as_deref(),
                 &annotations,
                 false,
@@ -2578,7 +2604,7 @@ impl<'a> super::Transform<'a> {
             f.r#async,
             f.generator,
             false,
-            None,
+            force_self,
             f.return_type.as_deref(),
             &annotations,
             false,
@@ -2588,8 +2614,21 @@ impl<'a> super::Transform<'a> {
     }
 
     pub fn transform_arrow_function(&mut self, arrow: &'a ArrowFunctionExpression<'a>) -> Expr {
+        self.transform_arrow_function_with_self_void(arrow, None)
+    }
+
+    pub fn transform_arrow_function_with_self_void(
+        &mut self,
+        arrow: &'a ArrowFunctionExpression<'a>,
+        context_self_void: Option<bool>,
+    ) -> Expr {
         let annotations = self.annotations_before(arrow.span.start);
         let stmts: &'a [Statement<'a>] = &arrow.body.statements;
+        let force_self = if context_self_void == Some(true) {
+            Some(false)
+        } else {
+            None
+        };
         self.arrow_concise_flags.push(arrow.expression);
         let expr = self.transform_function_like(
             arrow.params.as_ref(),
@@ -2598,7 +2637,7 @@ impl<'a> super::Transform<'a> {
             arrow.r#async,
             false,
             true,
-            None,
+            force_self,
             arrow.return_type.as_deref(),
             &annotations,
             false,
@@ -2639,8 +2678,14 @@ impl<'a> super::Transform<'a> {
             }
         }
 
+        let expected_self_void = self
+            .function_stack
+            .last()
+            .and_then(|f| f.return_ty.function_self_void());
         let value = ret.argument.as_ref().map(|arg| {
-            let (pre, val) = self.capture(|ctx| ctx.transform_expression(arg));
+            let (pre, val) = self.capture(|ctx| {
+                ctx.transform_expression_with_self_void(arg, expected_self_void)
+            });
             out.extend(pre);
             val
         });
@@ -3098,12 +3143,20 @@ impl<'a> super::Transform<'a> {
         kind: VariableDeclarationKind,
         out: &mut Vec<Stmt>,
     ) {
+        let declared_ty = self.parse_type_annotation(&decl.id.type_annotation);
+        let expected_self_void = if decl.id.type_annotation.is_some() {
+            declared_ty.function_self_void()
+        } else {
+            None
+        };
         // Loop initializer variables were marked predeclared in the loop scope, so
         // assignment mode is appropriate; but we want a local declaration for the
         // first assignment in Lua. Emit `local name = value` if not yet assigned.
         if let BindingPatternKind::BindingIdentifier(id) = &decl.id.kind {
             let name = id.name.to_string();
-            let value = decl.init.as_ref().map(|e| self.transform_expression(e));
+            let value = decl.init.as_ref().map(|e| {
+                self.transform_expression_with_self_void(e, expected_self_void)
+            });
             let mut pre = std::mem::take(&mut self.preceding);
             out.append(&mut pre);
             let lua_name = self.safe_name(&name);
@@ -3114,12 +3167,7 @@ impl<'a> super::Transform<'a> {
             self.declare_var(
                 &name,
                 VarInfo {
-                    ty: decl
-                        .id
-                        .type_annotation
-                        .as_ref()
-                        .map(|t| self.parse_ts_type(&t.type_annotation, 0))
-                        .unwrap_or(Ty::Unknown),
+                    ty: declared_ty,
                     is_const: kind == VariableDeclarationKind::Const,
                     ..Default::default()
                 },

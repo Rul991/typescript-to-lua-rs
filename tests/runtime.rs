@@ -912,6 +912,48 @@ Update = (dt: number) => {
 }
 
 #[test]
+fn this_void_contextual_arrow_functions() {
+    let source = r#"
+declare let Update: (this: void, dt: number) => void;
+declare let Reset: (this: void, x: number) => void;
+declare function run(cb: (this: void, x: number) => number): number;
+const f: (this: void, x: number) => number = x => x + 1;
+function make(): (this: void, x: number) => string { return x => "v" + x; }
+Update = (dt: number) => { Reset(dt); };
+Reset = function(x: number) { Update(x); };
+run(x => f(x));
+"#;
+    let options = CompilerOptions {
+        no_header: true,
+        lua_lib_import: LuaLibImportKind::Inline,
+        ..Default::default()
+    };
+    let result = transpile_source(source, "main.ts", &options).expect("transpile failed");
+    let code = result.code;
+    assert!(
+        !code.contains("function(____"),
+        "contextual this:void arrow should not get a dummy self parameter:\n{code}"
+    );
+    assert!(code.contains("Update = function(dt)"), "missing Update(dt):\n{code}");
+    assert!(
+        code.contains("Reset = function(x)"),
+        "missing Reset(x):\n{code}"
+    );
+    assert!(
+        code.contains("f = function(x) return x + 1 end"),
+        "missing contextual arrow initializer:\n{code}"
+    );
+    assert!(
+        code.contains("return function(x) return \"v\" .. tostring(x) end"),
+        "missing contextual returned arrow:\n{code}"
+    );
+    assert!(
+        code.contains("function(x) return f(x) end"),
+        "missing contextual callback argument:\n{code}"
+    );
+}
+
+#[test]
 fn this_void_index_ambient_with_index_source() {
     let root = PathBuf::from(std::env::temp_dir()).join(format!(
         "tstl-rs-index-ambient-{}-{}",
@@ -1067,6 +1109,14 @@ Render = () => {}
     ] {
         assert!(!code.contains(bad), "unexpected colon call `{bad}` in:\n{code}");
     }
+    assert!(
+        code.contains("Update = function(dt)"),
+        "this:void Update arrow should not get a dummy self parameter:\n{code}"
+    );
+    assert!(
+        !code.contains("Update = function(____, dt)"),
+        "unexpected dummy self parameter in Update:\n{code}"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

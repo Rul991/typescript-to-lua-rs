@@ -141,6 +141,48 @@ impl<'a> super::Transform<'a> {
         }
     }
 
+    /// Transforms an expression with a contextual `this: void` type, if known.
+    /// This only affects function expressions and arrow functions, which inherit
+    /// their `this` context from the surrounding type (e.g. an assignment to a
+    /// variable declared with `(this: void, ...) => ...`).
+    pub fn transform_expression_with_self_void(
+        &mut self,
+        expr: &'a Expression<'a>,
+        self_void: Option<bool>,
+    ) -> Expr {
+        if self_void != Some(true) {
+            return self.transform_expression(expr);
+        }
+        match expr {
+            Expression::ArrowFunctionExpression(arrow) => {
+                self.transform_arrow_function_with_self_void(arrow, Some(true))
+            }
+            Expression::FunctionExpression(func) => {
+                self.transform_function_expression_with_self_void(func, false, Some(true))
+            }
+            Expression::ParenthesizedExpression(paren) => {
+                let inner = self.transform_expression_with_self_void(&paren.expression, self_void);
+                match inner {
+                    Expr::Call { .. } | Expr::MethodCall { .. } => Expr::Paren(Box::new(inner)),
+                    other => other,
+                }
+            }
+            Expression::TSAsExpression(e) => {
+                self.transform_expression_with_self_void(&e.expression, self_void)
+            }
+            Expression::TSSatisfiesExpression(e) => {
+                self.transform_expression_with_self_void(&e.expression, self_void)
+            }
+            Expression::TSTypeAssertion(e) => {
+                self.transform_expression_with_self_void(&e.expression, self_void)
+            }
+            Expression::TSNonNullExpression(e) => {
+                self.transform_expression_with_self_void(&e.expression, self_void)
+            }
+            _ => self.transform_expression(expr),
+        }
+    }
+
     pub fn transform_identifier(&mut self, name: &str) -> Expr {
         // Enum member initializers may reference earlier members by bare name.
         if let Some(members) = self.enum_member_refs.last() {
@@ -1080,7 +1122,9 @@ impl<'a> super::Transform<'a> {
                 let self_void = ty
                     .function_self_void()
                     .unwrap_or(self.default_call_is_void());
-                let args = self.transform_arguments(&call.arguments);
+                let params = ty.function_params();
+                let args =
+                    self.transform_arguments_with_expected(&call.arguments, params.as_deref());
                 let mut full_args = Vec::new();
                 if !self_void {
                     full_args.push(self.call_context_expr());
@@ -1092,13 +1136,15 @@ impl<'a> super::Transform<'a> {
             _ => {
                 let (callee_pre, callee) =
                     self.capture(|ctx| ctx.transform_expression(&call.callee));
-                let args = self.transform_arguments(&call.arguments);
-                self.add_preceding_all(callee_pre);
-                let mut full_args = Vec::new();
-                let callee_void = self
-                    .infer_expr_ty(&call.callee)
+                let callee_ty = self.infer_expr_ty(&call.callee);
+                let callee_void = callee_ty
                     .function_self_void()
                     .unwrap_or(self.default_call_is_void());
+                let params = callee_ty.function_params();
+                let args =
+                    self.transform_arguments_with_expected(&call.arguments, params.as_deref());
+                self.add_preceding_all(callee_pre);
+                let mut full_args = Vec::new();
                 if !callee_void {
                     full_args.push(self.call_context_expr());
                 }
@@ -1248,13 +1294,26 @@ impl<'a> super::Transform<'a> {
     }
 
     pub fn transform_arguments(&mut self, args: &'a [Argument<'a>]) -> Vec<Expr> {
+        self.transform_arguments_with_expected(args, None)
+    }
+
+    pub fn transform_arguments_with_expected(
+        &mut self,
+        args: &'a [Argument<'a>],
+        expected_params: Option<&[Ty]>,
+    ) -> Vec<Expr> {
         let has_spread = args.iter().any(|a| matches!(a, Argument::SpreadElement(_)));
         if !has_spread {
             let mut results = Vec::new();
             let mut pres: Vec<Vec<Stmt>> = Vec::new();
-            for arg in args {
+            for (index, arg) in args.iter().enumerate() {
                 let expr = arg.as_expression().unwrap();
-                let (pre, value) = self.capture(|ctx| ctx.transform_expression(expr));
+                let self_void = expected_params
+                    .and_then(|params| params.get(index))
+                    .and_then(|ty| ty.function_self_void());
+                let (pre, value) = self.capture(|ctx| {
+                    ctx.transform_expression_with_self_void(expr, self_void)
+                });
                 pres.push(pre);
                 results.push(value);
             }
@@ -1280,7 +1339,7 @@ impl<'a> super::Transform<'a> {
             temp.clone(),
             Some(Expr::call_name("__TS__SparseArrayNew", vec![])),
         ));
-        for arg in args {
+        for (index, arg) in args.iter().enumerate() {
             match arg {
                 Argument::SpreadElement(spread) => {
                     let (pre, value) =
@@ -1294,7 +1353,12 @@ impl<'a> super::Transform<'a> {
                 }
                 other => {
                     if let Some(expr) = other.as_expression() {
-                        let (pre, value) = self.capture(|ctx| ctx.transform_expression(expr));
+                        let self_void = expected_params
+                            .and_then(|params| params.get(index))
+                            .and_then(|ty| ty.function_self_void());
+                        let (pre, value) = self.capture(|ctx| {
+                            ctx.transform_expression_with_self_void(expr, self_void)
+                        });
                         self.add_preceding_all(pre);
                         self.add_preceding(stmt_expr(Expr::call_name(
                             "__TS__SparseArrayPush",
@@ -2188,6 +2252,7 @@ impl<'a> super::Transform<'a> {
         right: &'a Expression<'a>,
         expression_result: bool,
     ) -> (Vec<Stmt>, Expr) {
+        let expected_self_void = self.target_expected_self_void(&target);
         // Evaluate target reference components first (matching JS order).
         let mut target_parts = match &target {
             LeftTarget::Identifier(name) => TargetParts {
@@ -2197,7 +2262,9 @@ impl<'a> super::Transform<'a> {
             LeftTarget::StaticMember { object, name } => {
                 let ty = self.infer_expr_ty(object);
                 if let Some(builtin) = self.try_assignment_builtin(object, name, ty.clone()) {
-                    let (pre, right_val) = self.capture(|ctx| ctx.transform_expression(right));
+                    let (pre, right_val) = self.capture(|ctx| {
+                        ctx.transform_expression_with_self_void(right, expected_self_void)
+                    });
                     self.add_preceding_all(pre);
                     self.add_preceding(stmt_expr(Expr::call(builtin, vec![right_val.clone()])));
                     return (Vec::new(), right_val);
@@ -2258,7 +2325,9 @@ impl<'a> super::Transform<'a> {
                     .is_some_and(|c| self.class_accessor_has(c, name))
                 {
                     let base = self.transform_super_expr();
-                    let (pre, right_val) = self.capture(|ctx| ctx.transform_expression(right));
+                    let (pre, right_val) = self.capture(|ctx| {
+                        ctx.transform_expression_with_self_void(right, expected_self_void)
+                    });
                     self.add_preceding_all(pre);
                     let call = self.lualib_call(
                         "DescriptorSet",
@@ -2278,7 +2347,9 @@ impl<'a> super::Transform<'a> {
         self.add_preceding_all(std::mem::take(&mut target_parts.pre));
 
         // Transform right side, preserving order for member targets.
-        let (mut right_pre, right_val) = self.capture(|ctx| ctx.transform_expression(right));
+        let (mut right_pre, right_val) = self.capture(|ctx| {
+            ctx.transform_expression_with_self_void(right, expected_self_void)
+        });
         let target_expr = match &mut target_parts.target {
             TargetKind::Identifier(expr) => {
                 self.add_preceding_all(right_pre);
@@ -2354,6 +2425,32 @@ impl<'a> super::Transform<'a> {
         all.extend(stmts);
         all.extend(std::mem::take(&mut self.preceding));
         all
+    }
+
+    fn target_expected_self_void(&self, target: &LeftTarget<'a>) -> Option<bool> {
+        fn props_self_void(obj_ty: &Ty, name: &str) -> Option<bool> {
+            match obj_ty.strip_nullish() {
+                Ty::ObjectProps(props) => props.get(name).and_then(|ty| ty.function_self_void()),
+                Ty::Union(types) => types
+                    .iter()
+                    .find_map(|ty| props_self_void(ty, name)),
+                _ => None,
+            }
+        }
+        match target {
+            LeftTarget::Identifier(name) => self.lookup_type(name).function_self_void(),
+            LeftTarget::StaticMember { object, name } => {
+                props_self_void(&self.infer_expr_ty(object), name)
+            }
+            LeftTarget::ComputedMember { object, index } => {
+                if let Expression::StringLiteral(s) = index {
+                    props_self_void(&self.infer_expr_ty(object), s.value.as_str())
+                } else {
+                    None
+                }
+            }
+            LeftTarget::PrivateField { .. } => None,
+        }
     }
 
     fn identifier_target_expr(&self, name: &str) -> Expr {

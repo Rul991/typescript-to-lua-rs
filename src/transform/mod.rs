@@ -108,6 +108,13 @@ impl Ty {
         }
     }
 
+    pub fn function_params(&self) -> Option<Vec<Ty>> {
+        match self.strip_nullish() {
+            Ty::Function(sig) => Some(sig.params),
+            _ => None,
+        }
+    }
+
     pub fn mark_no_self(self) -> Ty {
         match self {
             Ty::Function(mut sig) => {
