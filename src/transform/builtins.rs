@@ -47,6 +47,23 @@ impl<'a> super::Transform<'a> {
         if let Ty::Promise(inner) = obj_ty.strip_nullish() {
             return self.transform_promise_method_call(call, member, name, &inner);
         }
+        match obj_ty.strip_nullish() {
+            Ty::Map(key, val) => {
+                if name == "forEach" {
+                    let map_ty = Ty::Map(key, val);
+                    let hints = vec![self_call_hints_for_map(&map_ty)];
+                    return self.transform_collection_method_call(call, member, name, &hints);
+                }
+            }
+            Ty::Set(elem) => {
+                if name == "forEach" {
+                    let set_ty = Ty::Set(elem);
+                    let hints = vec![self_call_hints_for_set(&set_ty)];
+                    return self.transform_collection_method_call(call, member, name, &hints);
+                }
+            }
+            _ => {}
+        }
         if matches!(
             obj_ty.strip_nullish(),
             Ty::Object | Ty::ObjectProps(_) | Ty::Unknown
@@ -298,7 +315,22 @@ impl<'a> super::Transform<'a> {
     ) -> Option<Expr> {
         match name {
             "from" => {
-                let args = self.transform_arguments(&call.arguments);
+                let elem_ty = call
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .map(|e| self.infer_expr_ty(e))
+                    .map(|ty| match ty.strip_nullish() {
+                        Ty::Array(inner) => *inner,
+                        Ty::Tuple(elems) => elems.first().cloned().unwrap_or(Ty::Unknown),
+                        Ty::Set(inner) => *inner,
+                        Ty::String => Ty::String,
+                        _ => Ty::Unknown,
+                    })
+                    .unwrap_or(Ty::Unknown);
+                let hints = vec![(1, vec![elem_ty, Ty::Number])];
+                let args =
+                    self.transform_custom_args_with_hints(&call.arguments, &hints);
                 Some(self.lualib_call("ArrayFrom", args))
             }
             "isArray" => {
@@ -525,6 +557,35 @@ impl<'a> super::Transform<'a> {
             "LuaBitwiseNot" => unary(UnaryOp::BitNot, &mut args),
             "LuaLength" => unary(UnaryOp::Len, &mut args),
             _ => None,
+        }
+    }
+
+    fn transform_collection_method_call(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        member: &'a StaticMemberExpression<'a>,
+        name: &str,
+        hints: &[(usize, Vec<Ty>)],
+    ) -> Option<Expr> {
+        let (recv_pre, receiver) = self.capture(|ctx| ctx.transform_expression(&member.object));
+        let (arg_pre, args) =
+            self.capture(|ctx| ctx.transform_custom_args_with_hints(&call.arguments, hints));
+        self.add_preceding_all(recv_pre);
+        let valid_ident =
+            crate::printer::is_valid_lua_ident(name) && !crate::printer::is_lua_keyword(name);
+        let receiver = if arg_pre.is_empty() && valid_ident {
+            receiver
+        } else {
+            self.move_to_temp(receiver, "recv", false)
+        };
+        self.add_preceding_all(arg_pre);
+        if valid_ident {
+            Some(Expr::method_call(receiver, name, args))
+        } else {
+            let method = Expr::index(receiver.clone(), Expr::String(name.to_string()));
+            let mut full = vec![receiver];
+            full.extend(args);
+            Some(Expr::call(method, full))
         }
     }
 
@@ -1235,6 +1296,26 @@ impl<'a> super::Transform<'a> {
         };
         self.add_preceding_all(arg_pre);
         (receiver, args)
+    }
+}
+
+fn self_call_hints_for_map(map_ty: &Ty) -> (usize, Vec<Ty>) {
+    match map_ty.strip_nullish() {
+        Ty::Map(key, val) => (
+            0,
+            vec![(*val).clone(), (*key).clone(), map_ty.clone()],
+        ),
+        _ => (0, vec![]),
+    }
+}
+
+fn self_call_hints_for_set(set_ty: &Ty) -> (usize, Vec<Ty>) {
+    match set_ty.strip_nullish() {
+        Ty::Set(elem) => (
+            0,
+            vec![(*elem).clone(), (*elem).clone(), set_ty.clone()],
+        ),
+        _ => (0, vec![]),
     }
 }
 

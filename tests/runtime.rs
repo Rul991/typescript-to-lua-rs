@@ -1264,3 +1264,136 @@ atry_ok().then(v => console.log("ok", v));
         "3\n1\t2\nfin\na\t2\ninner\nouter\n8\t9\n5\t6\ncaught\tbad\nafter\nres\t5\nok\t7\n"
     );
 }
+
+#[test]
+fn type_inference_contextual_this_templates_and_optional_calls() {
+    let source = r#"
+class C {
+  s: string = "hi";
+  f(): string[] { return ["a", "b"]; }
+  static arr: string[] = ["x", "y"];
+}
+const c = new C();
+console.log(c.s.toUpperCase(), c.f().join(","), C.arr.join("-"));
+function fr() { return ["c", "d"]; }
+console.log(fr().join("+"));
+
+for (let s = "abc", i = 0; i < 1; i++) {
+  console.log(s.toUpperCase());
+}
+
+function destructParam({ a }: { a: string }) { return a.toUpperCase(); }
+console.log(destructParam({ a: "hi" }));
+
+const obj = { a: "x", b: "y" };
+console.log(Object.entries(obj).map(([k, v]) => k + ":" + v.toUpperCase()).join(","));
+console.log(Array.from(["a", "b"], x => x.toUpperCase()).join(","));
+
+const m = new Map<string, string>([["k", "v"]]);
+m.forEach((v, k) => console.log("map", k, v.toUpperCase()));
+const st = new Set<string>(["q"]);
+st.forEach(v => console.log("set", v.toUpperCase()));
+
+interface I { f: (this: void, x: number) => number; }
+const o: I = { f(x) { return x + 1; } };
+console.log(o.f(2));
+
+class D {
+  f: (this: void, x: number) => number = x => x + 1;
+  m(this: void, x: number) { return x * 2; }
+}
+const d: D = new D();
+console.log(d.f(4), d.m(3));
+
+function tag(strings: TemplateStringsArray, ...values: number[]) {
+  return strings[0] + strings.raw[0] + values[0] + strings[1];
+}
+console.log(tag`a${1}b`);
+
+const arrow = (x: number) => x + 1;
+let maybeFn: ((x: number) => number) | undefined = arrow;
+console.log(maybeFn?.(41));
+let missing: ((x: number) => number) | undefined = undefined;
+console.log(missing?.(1));
+const str = "abc";
+console.log((str as any as string).foo?.());
+
+let order = "";
+function key(name: string): any { order += name; return { trim() { return name; } }; }
+const src2: any = { a: "A", b: "B" };
+const { [key("a")?.trim()]: da, [key("b")?.trim()]: db } = src2;
+console.log(order, da, db);
+"#;
+    let out = run_ts(source);
+    if out.is_empty() {
+        return;
+    }
+    assert_eq!(
+        out,
+        "HI\ta,b\tx-y\nc+d\nABC\nHI\na:X,b:Y\nA,B\nmap\tk\tV\nset\tQ\n3\n5\t6\naa1b\n42\nnil\nnil\nab\tA\tB\n"
+    );
+}
+
+#[test]
+fn import_equals_uses_module_export_type() {
+    let lua = match lua_command() {
+        Some(l) => l,
+        None => return,
+    };
+    let root = PathBuf::from(std::env::temp_dir()).join(format!(
+        "tstl-rs-import-equals-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("helper.ts"),
+        r#"function hello(this: void, name: string) { console.log("hi", name); }
+export = hello;
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("main.ts"),
+        r#"import hello = require("./helper");
+hello("bob");
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tsconfig.json"),
+        r#"{
+  "compilerOptions": { "rootDir": ".", "outDir": "out" },
+  "tstl": { "noHeader": true, "luaLibImport": "inline", "strict": true },
+  "include": ["main.ts", "helper.ts"]
+}"#,
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_tstl");
+    let status = Command::new(bin)
+        .arg("-p")
+        .arg("tsconfig.json")
+        .current_dir(&root)
+        .output()
+        .expect("failed to run tstl");
+    assert!(
+        status.status.success(),
+        "tstl failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let code = std::fs::read_to_string(root.join("out/main.lua")).unwrap();
+    assert!(!code.contains("hello(nil"), "unexpected nil self context:\n{code}");
+    let out = Command::new(lua)
+        .arg("main.lua")
+        .current_dir(root.join("out"))
+        .output()
+        .expect("failed to run lua");
+    assert!(
+        out.status.success(),
+        "lua failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hi\tbob\n");
+    let _ = std::fs::remove_dir_all(&root);
+}

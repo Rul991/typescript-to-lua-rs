@@ -150,35 +150,60 @@ impl<'a> super::Transform<'a> {
         expr: &'a Expression<'a>,
         self_void: Option<bool>,
     ) -> Expr {
-        if self_void != Some(true) {
-            return self.transform_expression(expr);
-        }
+        self.transform_expression_with_context(expr, self_void, None)
+    }
+
+    pub fn transform_expression_with_context(
+        &mut self,
+        expr: &'a Expression<'a>,
+        self_void: Option<bool>,
+        expected_ty: Option<&Ty>,
+    ) -> Expr {
+        let resolved_self_void =
+            self_void.or_else(|| expected_ty.and_then(|ty| ty.function_self_void()));
         match expr {
             Expression::ArrowFunctionExpression(arrow) => {
-                self.transform_arrow_function_with_self_void(arrow, Some(true))
+                self.transform_arrow_function_with_self_void(arrow, resolved_self_void)
             }
-            Expression::FunctionExpression(func) => {
-                self.transform_function_expression_with_self_void(func, false, Some(true))
+            Expression::FunctionExpression(func) => self.transform_function_expression_with_self_void(
+                func,
+                false,
+                resolved_self_void,
+            ),
+            Expression::ObjectExpression(obj) => {
+                self.transform_object_literal_with_context(obj, expected_ty)
             }
             Expression::ParenthesizedExpression(paren) => {
-                let inner = self.transform_expression_with_self_void(&paren.expression, self_void);
+                let inner = self.transform_expression_with_context(
+                    &paren.expression,
+                    resolved_self_void,
+                    expected_ty,
+                );
                 match inner {
                     Expr::Call { .. } | Expr::MethodCall { .. } => Expr::Paren(Box::new(inner)),
                     other => other,
                 }
             }
-            Expression::TSAsExpression(e) => {
-                self.transform_expression_with_self_void(&e.expression, self_void)
-            }
-            Expression::TSSatisfiesExpression(e) => {
-                self.transform_expression_with_self_void(&e.expression, self_void)
-            }
-            Expression::TSTypeAssertion(e) => {
-                self.transform_expression_with_self_void(&e.expression, self_void)
-            }
-            Expression::TSNonNullExpression(e) => {
-                self.transform_expression_with_self_void(&e.expression, self_void)
-            }
+            Expression::TSAsExpression(e) => self.transform_expression_with_context(
+                &e.expression,
+                resolved_self_void,
+                expected_ty,
+            ),
+            Expression::TSSatisfiesExpression(e) => self.transform_expression_with_context(
+                &e.expression,
+                resolved_self_void,
+                expected_ty,
+            ),
+            Expression::TSTypeAssertion(e) => self.transform_expression_with_context(
+                &e.expression,
+                resolved_self_void,
+                expected_ty,
+            ),
+            Expression::TSNonNullExpression(e) => self.transform_expression_with_context(
+                &e.expression,
+                resolved_self_void,
+                expected_ty,
+            ),
             _ => self.transform_expression(expr),
         }
     }
@@ -441,6 +466,14 @@ impl<'a> super::Transform<'a> {
     }
 
     fn transform_object_literal(&mut self, obj: &'a ObjectExpression<'a>) -> Expr {
+        self.transform_object_literal_with_context(obj, None)
+    }
+
+    fn transform_object_literal_with_context(
+        &mut self,
+        obj: &'a ObjectExpression<'a>,
+        context: Option<&Ty>,
+    ) -> Expr {
         enum FieldItem {
             Field(Option<Expr>, Expr),
             Spread(Expr),
@@ -475,6 +508,19 @@ impl<'a> super::Transform<'a> {
                     if !key_pre[i].is_empty() {
                         last_pre_index = Some(i);
                     }
+                    let expected_prop = if p.computed {
+                        None
+                    } else {
+                        let key_name = match &p.key {
+                            PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
+                            PropertyKey::StringLiteral(s) => Some(s.value.to_string()),
+                            PropertyKey::NumericLiteral(n) => Some(format!("{}", n.value)),
+                            _ => None,
+                        };
+                        key_name.and_then(|key| {
+                            context.and_then(|ty| ty_property_ty(ty, &key))
+                        })
+                    };
                     let (vpre, value) = self.capture(|ctx| {
                         if p.shorthand {
                             if let Some(expr) = p.key.as_expression() {
@@ -483,7 +529,11 @@ impl<'a> super::Transform<'a> {
                                 }
                             }
                         }
-                        ctx.transform_expression(&p.value)
+                        ctx.transform_expression_with_context(
+                            &p.value,
+                            None,
+                            expected_prop.as_ref(),
+                        )
                     });
                     val_pre.push(vpre);
                     if !val_pre[i].is_empty() {
@@ -1168,13 +1218,20 @@ impl<'a> super::Transform<'a> {
 
     fn transform_optional_call_direct(&mut self, call: &'a CallExpression<'a>) -> Expr {
         // Wrap into an optional call step manually.
+        let callee_ty = self.infer_expr_ty(&call.callee);
+        let callee_self_void = callee_ty
+            .function_self_void()
+            .unwrap_or(self.default_call_is_void());
         let callee = self.transform_expression(&call.callee);
         let callee = self.move_to_temp(callee, "fn", false);
         let result = self.temp_name("opt_result");
         self.add_preceding(stmt_local(result.clone(), None));
         let (body, call_expr) = self.capture(|ctx| {
             let args = ctx.transform_arguments(&call.arguments);
-            let mut full = vec![callee.clone()];
+            let mut full = Vec::new();
+            if !callee_self_void {
+                full.push(ctx.call_context_expr());
+            }
             full.extend(args);
             Expr::call(callee.clone(), full)
         });
@@ -1308,11 +1365,10 @@ impl<'a> super::Transform<'a> {
             let mut pres: Vec<Vec<Stmt>> = Vec::new();
             for (index, arg) in args.iter().enumerate() {
                 let expr = arg.as_expression().unwrap();
-                let self_void = expected_params
-                    .and_then(|params| params.get(index))
-                    .and_then(|ty| ty.function_self_void());
+                let expected_ty = expected_params.and_then(|params| params.get(index));
+                let self_void = expected_ty.and_then(|ty| ty.function_self_void());
                 let (pre, value) = self.capture(|ctx| {
-                    ctx.transform_expression_with_self_void(expr, self_void)
+                    ctx.transform_expression_with_context(expr, self_void, expected_ty)
                 });
                 pres.push(pre);
                 results.push(value);
@@ -1353,11 +1409,10 @@ impl<'a> super::Transform<'a> {
                 }
                 other => {
                     if let Some(expr) = other.as_expression() {
-                        let self_void = expected_params
-                            .and_then(|params| params.get(index))
-                            .and_then(|ty| ty.function_self_void());
+                        let expected_ty = expected_params.and_then(|params| params.get(index));
+                        let self_void = expected_ty.and_then(|ty| ty.function_self_void());
                         let (pre, value) = self.capture(|ctx| {
-                            ctx.transform_expression_with_self_void(expr, self_void)
+                            ctx.transform_expression_with_context(expr, self_void, expected_ty)
                         });
                         self.add_preceding_all(pre);
                         self.add_preceding(stmt_expr(Expr::call_name(
@@ -1922,26 +1977,27 @@ impl<'a> super::Transform<'a> {
                 self.lower_chain(state, &steps[1..], is_delete)
             }
             ChainStep::OptionalCall { args } => {
-                // Builtin methods on known primitive types can be lowered directly
-                // since the method always exists when the receiver is valid.
-                if state.method.is_some()
-                    && state.receiver.is_some()
-                    && matches!(
-                        state.receiver_ty.strip_nullish(),
+                // Known builtin methods on primitives/arrays always exist, so they
+                // can be lowered directly without a nil check.
+                if let (Some(method), Some(_receiver)) = (&state.method, &state.receiver) {
+                    let rty = state.receiver_ty.strip_nullish();
+                    if matches!(
+                        rty,
                         Ty::String | Ty::Array(_) | Ty::Tuple(_) | Ty::Number | Ty::Function(_)
-                    )
-                {
-                    let call = self.build_chain_call_with_args(&state, args);
-                    let new_ty = call.1;
-                    state = ChainState {
-                        value: call.0,
-                        receiver: None,
-                        method: None,
-                        value_ty: new_ty,
-                        receiver_ty: Ty::Unknown,
-                        delete_key: None,
-                    };
-                    return self.lower_chain(state, &steps[1..], is_delete);
+                    ) && is_supported_builtin_method(&rty, method)
+                    {
+                        let call = self.build_chain_call_with_args(&state, args);
+                        let new_ty = call.1;
+                        state = ChainState {
+                            value: call.0,
+                            receiver: None,
+                            method: None,
+                            value_ty: new_ty,
+                            receiver_ty: Ty::Unknown,
+                            delete_key: None,
+                        };
+                        return self.lower_chain(state, &steps[1..], is_delete);
+                    }
                 }
                 let callee = self.move_to_temp(state.value.clone(), "opt_fn", false);
                 let result = self.temp_name("opt_result");
@@ -2099,7 +2155,16 @@ impl<'a> super::Transform<'a> {
             full.extend(args);
             return Expr::call(state.value.clone(), full);
         }
-        Expr::call(state.value.clone(), args)
+        let self_void = state
+            .value_ty
+            .function_self_void()
+            .unwrap_or(self.default_call_is_void());
+        let mut full = Vec::new();
+        if !self_void {
+            full.push(self.call_context_expr());
+        }
+        full.extend(args);
+        Expr::call(state.value.clone(), full)
     }
 
     fn transform_tagged_template(&mut self, tagged: &'a TaggedTemplateExpression<'a>) -> Expr {
@@ -2129,7 +2194,16 @@ impl<'a> super::Transform<'a> {
             value: Expr::table(raw_fields),
         });
         let strings_obj = Expr::table(fields);
+        let is_fn_literal = matches!(
+            tagged.tag,
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+        );
+        if is_fn_literal {
+            self.pending_param_types =
+                Some(vec![Ty::Array(Box::new(Ty::String))]);
+        }
         let (tag_pre, tag) = self.capture(|ctx| ctx.transform_expression(&tagged.tag));
+        self.pending_param_types = None;
         self.add_preceding_all(tag_pre);
         let exprs = self.transform_expression_list(&tagged.quasi.expressions);
         let mut args = vec![strings_obj];
@@ -3074,6 +3148,84 @@ fn bit_lib_name(op: BinaryOperator) -> &'static str {
         BinaryOperator::ShiftRight => "arshift",
         BinaryOperator::ShiftRightZeroFill => "rshift",
         _ => "band",
+    }
+}
+
+fn is_supported_builtin_method(ty: &Ty, name: &str) -> bool {
+    match ty {
+        Ty::String => matches!(
+            name,
+            "replace"
+                | "replaceAll"
+                | "concat"
+                | "indexOf"
+                | "substr"
+                | "substring"
+                | "slice"
+                | "toLowerCase"
+                | "toUpperCase"
+                | "trim"
+                | "trimEnd"
+                | "trimRight"
+                | "trimStart"
+                | "trimLeft"
+                | "split"
+                | "charAt"
+                | "charCodeAt"
+                | "startsWith"
+                | "endsWith"
+                | "includes"
+                | "repeat"
+                | "padStart"
+                | "padEnd"
+                | "toString"
+                | "valueOf"
+        ),
+        Ty::Array(_) | Ty::Tuple(_) => matches!(
+            name,
+            "at" | "concat"
+                | "entries"
+                | "fill"
+                | "push"
+                | "reverse"
+                | "shift"
+                | "unshift"
+                | "sort"
+                | "pop"
+                | "forEach"
+                | "find"
+                | "findIndex"
+                | "includes"
+                | "indexOf"
+                | "map"
+                | "filter"
+                | "reduce"
+                | "reduceRight"
+                | "some"
+                | "every"
+                | "slice"
+                | "splice"
+                | "join"
+                | "flat"
+                | "flatMap"
+                | "toReversed"
+                | "toSorted"
+                | "toSpliced"
+                | "with"
+                | "toString"
+                | "valueOf"
+        ),
+        Ty::Number => matches!(name, "toString" | "toFixed" | "valueOf"),
+        Ty::Function(_) => matches!(name, "call" | "apply" | "bind"),
+        _ => false,
+    }
+}
+
+fn ty_property_ty(ty: &Ty, name: &str) -> Option<Ty> {
+    match ty.strip_nullish() {
+        Ty::ObjectProps(props) => props.get(name).cloned(),
+        Ty::Union(types) => types.iter().find_map(|t| ty_property_ty(t, name)),
+        _ => None,
     }
 }
 

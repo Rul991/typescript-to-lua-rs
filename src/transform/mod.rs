@@ -260,6 +260,7 @@ pub struct ModuleInfo {
     pub values: HashMap<String, Ty>,
     pub custom_names: HashMap<String, String>,
     pub types: HashMap<String, Ty>,
+    pub export_equals: Option<Ty>,
 }
 
 #[derive(Debug, Clone)]
@@ -793,6 +794,7 @@ impl<'a> Transform<'a> {
                     "Promise" | "PromiseLike" => {
                         Ty::Promise(Box::new(args.first().cloned().unwrap_or(Ty::Unknown)))
                     }
+                    "TemplateStringsArray" => Ty::Array(Box::new(Ty::String)),
                     "LuaMultiReturn" => {
                         let elems = match args.first() {
                             Some(Ty::Tuple(v)) => v.clone(),
@@ -985,9 +987,7 @@ impl<'a> Transform<'a> {
                     .this_param
                     .as_ref()
                     .is_some_and(|p| self.type_is_void(&p.type_annotation))
-                    || self.annotations_before(m.span.start).no_self
-                    || self.file_no_self
-                    || self.options.no_implicit_self;
+                    || self.annotations_before(m.span.start).no_self;
                 let params = m
                     .params
                     .items
@@ -1322,7 +1322,19 @@ impl<'a> Transform<'a> {
                 "RegExp" => Ty::RegExp,
                 "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError"
                 | "URIError" => Ty::Object,
-                _ => Ty::Object,
+                _ => {
+                    if let Some(ty) = self.type_aliases.get(id.name.as_str()) {
+                        if !matches!(ty, Ty::Unknown) {
+                            return ty.clone();
+                        }
+                    }
+                    if let Some(info) = self.lookup_var(id.name.as_str()) {
+                        if matches!(info.ty, Ty::ObjectProps(_)) {
+                            return info.ty.clone();
+                        }
+                    }
+                    Ty::Object
+                }
             },
             Expression::StaticMemberExpression(m) => {
                 self.infer_member_ty(&m.object, m.property.name.as_str())
@@ -1381,6 +1393,9 @@ impl<'a> Transform<'a> {
             if obj.is_array() || obj.is_string() {
                 return Ty::Number;
             }
+        }
+        if property == "raw" && obj.is_array() {
+            return Ty::Array(Box::new(Ty::String));
         }
         if obj.is_string() {
             return match property {
@@ -1549,7 +1564,14 @@ impl<'a> Transform<'a> {
             .iter()
             .map(|p| self.parse_type_annotation(&p.pattern.type_annotation))
             .collect();
-        let ret = self.parse_type_annotation(&f.return_type);
+        let mut ret = self.parse_type_annotation(&f.return_type);
+        if matches!(ret, Ty::Unknown) {
+            if let Some(body) = &f.body {
+                if let Some(inferred) = find_return_ty(self, &body.statements) {
+                    ret = inferred;
+                }
+            }
+        }
         Ty::Function(FnSig {
             self_void,
             params,
@@ -1734,9 +1756,28 @@ impl<'a> Transform<'a> {
                         return Ty::Promise(Box::new(Ty::Array(Box::new(Ty::Object))));
                     }
                     ("Object", "keys") => return Ty::Array(Box::new(Ty::String)),
-                    ("Object", "values") => return Ty::Array(Box::new(Ty::Unknown)),
+                    ("Object", "values") => {
+                        let arg_ty = call
+                            .arguments
+                            .first()
+                            .and_then(|a| a.as_expression())
+                            .map(|e| self.infer_expr_ty(e))
+                            .unwrap_or(Ty::Unknown);
+                        let value_ty = object_value_ty(&arg_ty);
+                        return Ty::Array(Box::new(value_ty));
+                    }
                     ("Object", "entries") => {
-                        return Ty::Array(Box::new(Ty::Array(Box::new(Ty::Unknown))))
+                        let arg_ty = call
+                            .arguments
+                            .first()
+                            .and_then(|a| a.as_expression())
+                            .map(|e| self.infer_expr_ty(e))
+                            .unwrap_or(Ty::Unknown);
+                        let value_ty = object_value_ty(&arg_ty);
+                        return Ty::Array(Box::new(Ty::Tuple(vec![
+                            Ty::String,
+                            value_ty,
+                        ])));
                     }
                     ("Array", "from" | "of") => return Ty::Array(Box::new(Ty::Unknown)),
                     _ => {}
@@ -1966,6 +2007,25 @@ fn sanitize_hint(hint: &str) -> String {
         "tmp".to_string()
     } else {
         out
+    }
+}
+
+fn object_value_ty(ty: &Ty) -> Ty {
+    match ty.strip_nullish() {
+        Ty::ObjectProps(props) => {
+            let mut merged: Option<Ty> = None;
+            for value in props.values() {
+                if matches!(value, Ty::Unknown) {
+                    continue;
+                }
+                merged = Some(match merged {
+                    Some(existing) => merge_ty(&existing, value),
+                    None => value.clone(),
+                });
+            }
+            merged.unwrap_or(Ty::Unknown)
+        }
+        _ => Ty::Unknown,
     }
 }
 

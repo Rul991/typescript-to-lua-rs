@@ -82,7 +82,13 @@ impl<'a> super::Transform<'a> {
                     }
                     Statement::ClassDeclaration(c) => {
                         if let Some(id) = &c.id {
-                            info.values.insert(id.name.to_string(), Ty::Object);
+                            let name = id.name.to_string();
+                            let class_ty = self
+                                .type_aliases
+                                .get(&name)
+                                .cloned()
+                                .unwrap_or(Ty::Object);
+                            info.values.insert(name, class_ty);
                         }
                     }
                     Statement::TSEnumDeclaration(e) => {
@@ -141,7 +147,12 @@ impl<'a> super::Transform<'a> {
                     if let Some(c) = custom {
                         info.custom_names.insert(name.clone(), c);
                     }
-                    info.values.insert(name, Ty::Object);
+                    let class_ty = self
+                        .type_aliases
+                        .get(&name)
+                        .cloned()
+                        .unwrap_or(Ty::Object);
+                    info.values.insert(name, class_ty);
                 }
             }
             Declaration::TSEnumDeclaration(e) => {
@@ -270,6 +281,12 @@ impl<'a> super::Transform<'a> {
                     .entry(alias.key.clone())
                     .or_insert_with(|| ty.clone());
                 info.values.insert(local.clone(), ty.clone());
+            }
+        }
+        for stmt in &program.body {
+            if let Statement::TSExportAssignment(export) = stmt {
+                let ty = self.infer_expr_ty(&export.expression);
+                info.export_equals = Some(ty);
             }
         }
         self.pop_scope();
@@ -559,7 +576,7 @@ impl<'a> super::Transform<'a> {
         for elem in &class.body.body {
             match elem {
                 ClassElement::MethodDefinition(m) => {
-                    if m.kind == MethodDefinitionKind::Constructor || m.r#static {
+                    if m.kind == MethodDefinitionKind::Constructor {
                         continue;
                     }
                     if let Some(name) = static_prop_name_public(&m.key) {
@@ -579,16 +596,24 @@ impl<'a> super::Transform<'a> {
                                 .unwrap_or(Ty::Unknown),
                             _ => self.function_ty_from_decl(&m.value),
                         };
-                        if self.annotations_before(m.span.start).no_self {
-                            ty = ty.mark_no_self();
+                        let explicit_this_void = m
+                            .value
+                            .this_param
+                            .as_ref()
+                            .is_some_and(|p| self.type_is_void(&p.type_annotation));
+                        let method_no_self = self.annotations_before(m.span.start).no_self
+                            || self.annotations_before(m.value.span.start).no_self;
+                        if let Ty::Function(sig) = &mut ty {
+                            sig.self_void = explicit_this_void || method_no_self;
                         }
-                        props.insert(name, ty);
+                        if m.r#static {
+                            props.entry(name).or_insert(ty);
+                        } else {
+                            props.insert(name, ty);
+                        }
                     }
                 }
                 ClassElement::PropertyDefinition(p) => {
-                    if p.r#static {
-                        continue;
-                    }
                     if let Some(name) = static_prop_name_public(&p.key) {
                         let ty = p
                             .type_annotation
@@ -596,7 +621,11 @@ impl<'a> super::Transform<'a> {
                             .map(|a| self.parse_ts_type(&a.type_annotation, 0))
                             .or_else(|| p.value.as_ref().map(|v| self.infer_expr_ty(v)))
                             .unwrap_or(Ty::Unknown);
-                        props.insert(name, ty);
+                        if p.r#static {
+                            props.entry(name).or_insert(ty);
+                        } else {
+                            props.insert(name, ty);
+                        }
                     }
                 }
                 _ => {}
@@ -1181,8 +1210,13 @@ impl<'a> super::Transform<'a> {
                 Statement::ClassDeclaration(c) => {
                     let Some(id) = &c.id else { continue };
                     let name = id.name.to_string();
+                    let class_ty = self
+                        .type_aliases
+                        .get(&name)
+                        .cloned()
+                        .unwrap_or(Ty::Object);
                     let info = VarInfo {
-                        ty: Ty::Object,
+                        ty: class_ty,
                         lua_name: self.custom_ident_names.get(&name).cloned(),
                         ..Default::default()
                     };
@@ -1375,8 +1409,13 @@ impl<'a> super::Transform<'a> {
                         .cloned()
                         .or_else(|| self.direct_export_keys.get(&name).cloned())
                         .unwrap_or_else(|| name.clone());
+                    let class_ty = self
+                        .type_aliases
+                        .get(&name)
+                        .cloned()
+                        .unwrap_or(Ty::Object);
                     let info = VarInfo {
-                        ty: Ty::Object,
+                        ty: class_ty,
                         export_ref: Some(ExportRef {
                             table: Some(target.clone()),
                             key,
@@ -1675,6 +1714,11 @@ impl<'a> super::Transform<'a> {
         out: &mut Vec<Stmt>,
     ) {
         let declared_ty = self.parse_type_annotation(&decl.id.type_annotation);
+        let context_ty = if matches!(declared_ty, Ty::Unknown | Ty::Any) {
+            None
+        } else {
+            Some(declared_ty.clone())
+        };
         let expected_self_void = if decl.id.type_annotation.is_some() {
             declared_ty.function_self_void()
         } else {
@@ -1687,7 +1731,11 @@ impl<'a> super::Transform<'a> {
             // Register/update type info.
             if let Some(init) = &decl.init {
                 let (pre, value) = self.capture(|ctx| {
-                    ctx.transform_expression_with_self_void(init, expected_self_void)
+                    ctx.transform_expression_with_context(
+                        init,
+                        expected_self_void,
+                        context_ty.as_ref(),
+                    )
                 });
                 out.extend(pre);
                 if self.is_name_predeclared_or_special(&name) {
@@ -1740,7 +1788,11 @@ impl<'a> super::Transform<'a> {
             .is_some_and(|init| matches!(self.infer_expr_ty(init), Ty::MultiReturn(_)));
         let mut root_value = if let Some(init) = &decl.init {
             let (pre, value) = self.capture(|ctx| {
-                ctx.transform_expression_with_self_void(init, expected_self_void)
+                ctx.transform_expression_with_context(
+                    init,
+                    expected_self_void,
+                    context_ty.as_ref(),
+                )
             });
             out.extend(pre);
             value
@@ -2092,15 +2144,12 @@ impl<'a> super::Transform<'a> {
     ) -> Expr {
         let param_hints = self.pending_param_types.take();
         let has_this_void = this_param.is_some_and(|p| self.type_is_void(&p.type_annotation));
-        let is_void = match force_self {
-            Some(v) => !v,
-            None => {
-                has_this_void
-                    || annotations.no_self
-                    || self.file_no_self
-                    || self.options.no_implicit_self
-            }
-        };
+        let is_void = has_this_void
+            || annotations.no_self
+            || match force_self {
+                Some(v) => !v,
+                None => self.file_no_self || self.options.no_implicit_self,
+            };
 
         let mut lua_params: Vec<String> = Vec::new();
         let mut has_dummy_context = false;
@@ -2142,28 +2191,33 @@ impl<'a> super::Transform<'a> {
         let mut binding_index = 0usize;
         let mut param_index = 0usize;
         for param in &params.items {
+            let mut param_ty = self.parse_type_annotation(&param.pattern.type_annotation);
+            if matches!(param_ty, Ty::Unknown) {
+                if let BindingPatternKind::AssignmentPattern(assign) = &param.pattern.kind {
+                    param_ty = self.parse_type_annotation(&assign.left.type_annotation);
+                }
+            }
+            if matches!(param_ty, Ty::Unknown) {
+                if let Some(hint) = param_hints
+                    .as_ref()
+                    .and_then(|h| h.get(param_index))
+                    .cloned()
+                {
+                    param_ty = hint;
+                }
+            }
             // Unwrap `x = default` into the real identifier when possible.
             let (lua_name, default_init, pattern_to_bind, bind_ty) = match &param.pattern.kind {
                 BindingPatternKind::BindingIdentifier(id) => {
                     let name = id.name.to_string();
-                    let mut ty = self.parse_type_annotation(&param.pattern.type_annotation);
-                    if matches!(ty, Ty::Unknown) {
-                        if let Some(hint) = param_hints
-                            .as_ref()
-                            .and_then(|h| h.get(param_index))
-                            .cloned()
-                        {
-                            ty = hint;
-                        }
-                    }
                     self.declare_var(
                         &name,
                         VarInfo {
-                            ty: ty.clone(),
+                            ty: param_ty.clone(),
                             ..Default::default()
                         },
                     );
-                    (self.safe_name(&name), None, None, ty)
+                    (self.safe_name(&name), None, None, param_ty)
                 }
                 BindingPatternKind::AssignmentPattern(assign)
                     if matches!(assign.left.kind, BindingPatternKind::BindingIdentifier(_)) =>
@@ -2172,37 +2226,26 @@ impl<'a> super::Transform<'a> {
                         unreachable!()
                     };
                     let name = id.name.to_string();
-                    let mut ty = self.parse_type_annotation(&assign.left.type_annotation);
-                    if matches!(ty, Ty::Unknown) {
-                        if let Some(hint) = param_hints
-                            .as_ref()
-                            .and_then(|h| h.get(param_index))
-                            .cloned()
-                        {
-                            ty = hint;
-                        }
-                    }
                     self.declare_var(
                         &name,
                         VarInfo {
-                            ty: ty.clone(),
+                            ty: param_ty.clone(),
                             ..Default::default()
                         },
                     );
-                    (self.safe_name(&name), Some(&assign.right), None, ty)
+                    (self.safe_name(&name), Some(&assign.right), None, param_ty)
                 }
                 BindingPatternKind::AssignmentPattern(assign) => {
                     let temp = format!("____bindingPattern{binding_index}");
                     binding_index += 1;
-                    (temp, Some(&assign.right), Some(&assign.left), Ty::Unknown)
+                    (temp, Some(&assign.right), Some(&assign.left), param_ty)
                 }
                 _ => {
                     let temp = format!("____bindingPattern{binding_index}");
                     binding_index += 1;
-                    (temp, None, Some(&param.pattern), Ty::Unknown)
+                    (temp, None, Some(&param.pattern), param_ty)
                 }
             };
-            let _ = bind_ty;
             lua_params.push(lua_name.clone());
 
             if let Some(init) = default_init {
@@ -2210,6 +2253,7 @@ impl<'a> super::Transform<'a> {
             }
             if let Some(pattern) = pattern_to_bind {
                 self.bind_pattern_declare(pattern, Expr::ident(lua_name.clone()), &mut header);
+                self.apply_pattern_types(pattern, bind_ty);
             }
             param_index += 1;
         }
@@ -2491,7 +2535,19 @@ impl<'a> super::Transform<'a> {
             }
             let Some(value) = &field.value else { continue };
             let key = self.transform_property_key(&field.key, field.computed);
-            let (pre, val) = self.capture(|ctx| ctx.transform_expression(value));
+            let field_ty = self.parse_type_annotation(&field.type_annotation);
+            let expected = if matches!(field_ty, Ty::Unknown | Ty::Any) {
+                None
+            } else {
+                Some(&field_ty)
+            };
+            let (pre, val) = self.capture(|ctx| {
+                ctx.transform_expression_with_context(
+                    value,
+                    field_ty.function_self_void(),
+                    expected,
+                )
+            });
             field_stmts.extend(pre);
             field_stmts.push(stmt_assign(Expr::index(Expr::ident("self"), key), val));
         }
@@ -2692,13 +2748,17 @@ impl<'a> super::Transform<'a> {
             }
         }
 
-        let expected_self_void = self
-            .function_stack
-            .last()
-            .and_then(|f| f.return_ty.function_self_void());
+        let expected_ret_ty = fn_ctx.as_ref().map(|f| f.return_ty.clone());
+        let expected_self_void = expected_ret_ty
+            .as_ref()
+            .and_then(|ty| ty.function_self_void());
         let value = ret.argument.as_ref().map(|arg| {
             let (pre, val) = self.capture(|ctx| {
-                ctx.transform_expression_with_self_void(arg, expected_self_void)
+                ctx.transform_expression_with_context(
+                    arg,
+                    expected_self_void,
+                    expected_ret_ty.as_ref(),
+                )
             });
             out.extend(pre);
             val
@@ -3158,6 +3218,9 @@ impl<'a> super::Transform<'a> {
         out: &mut Vec<Stmt>,
     ) {
         let declared_ty = self.parse_type_annotation(&decl.id.type_annotation);
+        let var_ty = declared_ty
+            .clone()
+            .or_else_infer(|| decl.init.as_ref().map(|i| self.infer_expr_ty(i)));
         let expected_self_void = if decl.id.type_annotation.is_some() {
             declared_ty.function_self_void()
         } else {
@@ -3181,7 +3244,7 @@ impl<'a> super::Transform<'a> {
             self.declare_var(
                 &name,
                 VarInfo {
-                    ty: declared_ty,
+                    ty: var_ty,
                     is_const: kind == VariableDeclarationKind::Const,
                     ..Default::default()
                 },

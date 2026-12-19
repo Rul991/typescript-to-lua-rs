@@ -283,7 +283,19 @@ impl<'a> super::Transform<'a> {
                 }
                 if let Some(value) = &field.value {
                     let key = self.transform_property_key(&field.key, field.computed);
-                    let (pre, val) = self.capture(|ctx| ctx.transform_expression(value));
+                    let field_ty = self.parse_type_annotation(&field.type_annotation);
+                    let expected = if matches!(field_ty, Ty::Unknown | Ty::Any) {
+                        None
+                    } else {
+                        Some(&field_ty)
+                    };
+                    let (pre, val) = self.capture(|ctx| {
+                        ctx.transform_expression_with_context(
+                            value,
+                            field_ty.function_self_void(),
+                            expected,
+                        )
+                    });
                     body.extend(pre);
                     body.push(stmt_assign(Expr::index(Expr::ident("self"), key), val));
                 }
@@ -314,7 +326,19 @@ impl<'a> super::Transform<'a> {
                 }
                 if let Some(value) = &field.value {
                     let key = self.transform_property_key(&field.key, field.computed);
-                    let (pre, val) = self.capture(|ctx| ctx.transform_expression(value));
+                    let field_ty = self.parse_type_annotation(&field.type_annotation);
+                    let expected = if matches!(field_ty, Ty::Unknown | Ty::Any) {
+                        None
+                    } else {
+                        Some(&field_ty)
+                    };
+                    let (pre, val) = self.capture(|ctx| {
+                        ctx.transform_expression_with_context(
+                            value,
+                            field_ty.function_self_void(),
+                            expected,
+                        )
+                    });
                     body.extend(pre);
                     body.push(stmt_assign(Expr::index(Expr::ident("self"), key), val));
                 }
@@ -673,7 +697,19 @@ impl<'a> super::Transform<'a> {
                             key = Expr::String(custom.clone());
                         }
                     }
-                    let (pre, val) = self.capture(|ctx| ctx.transform_expression(value));
+                    let field_ty = self.parse_type_annotation(&p.type_annotation);
+                    let expected = if matches!(field_ty, Ty::Unknown | Ty::Any) {
+                        None
+                    } else {
+                        Some(&field_ty)
+                    };
+                    let (pre, val) = self.capture(|ctx| {
+                        ctx.transform_expression_with_context(
+                            value,
+                            field_ty.function_self_void(),
+                            expected,
+                        )
+                    });
                     out.extend(pre);
                     out.push(stmt_assign(Expr::index(class_local.clone(), key), val));
                 }
@@ -1241,10 +1277,25 @@ impl<'a> super::Transform<'a> {
 
     pub fn transform_import_equals(&mut self, imp: &'a TSImportEqualsDeclaration<'a>) -> Vec<Stmt> {
         let name = imp.id.name.to_string();
-        let value = match &imp.module_reference {
+        let (value, import_ty) = match &imp.module_reference {
             TSModuleReference::ExternalModuleReference(ext) => {
-                let (spec, _) = self.resolve_module_specifier(ext.expression.value.as_str());
-                Expr::call_name("require", vec![Expr::String(spec)])
+                let (spec, exports) =
+                    self.resolve_module_specifier(ext.expression.value.as_str());
+                let ty = exports
+                    .and_then(|info| {
+                        info.export_equals.or_else(|| {
+                            if info.values.is_empty() {
+                                None
+                            } else {
+                                Some(Ty::ObjectProps(info.values))
+                            }
+                        })
+                    })
+                    .unwrap_or(Ty::Unknown);
+                (
+                    Expr::call_name("require", vec![Expr::String(spec)]),
+                    ty,
+                )
             }
             other => {
                 let mut names: Vec<String> = Vec::new();
@@ -1257,14 +1308,14 @@ impl<'a> super::Transform<'a> {
                         expr = Expr::index(expr, Expr::String(n.clone()));
                     }
                 }
-                expr
+                (expr, Ty::Unknown)
             }
         };
         let lua_name = self.safe_name(&name);
         self.declare_var(
             &name,
             VarInfo {
-                ty: Ty::Unknown,
+                ty: import_ty,
                 ..Default::default()
             },
         );
