@@ -494,6 +494,10 @@ impl<'a> super::Transform<'a> {
                     items.push(FieldItem::Spread(value));
                 }
                 ObjectPropertyKind::ObjectProperty(p) => {
+                    if p.kind != PropertyKind::Init {
+                        self.errors
+                            .push("Accessors in object literal are not supported.".to_string());
+                    }
                     let (kpre, key) = if p.computed {
                         if let Some(expr) = p.key.as_expression() {
                             let (pre, value) = self.capture(|ctx| ctx.transform_expression(expr));
@@ -2328,6 +2332,7 @@ impl<'a> super::Transform<'a> {
         expression_result: bool,
     ) -> (Vec<Stmt>, Expr) {
         let expected_self_void = self.target_expected_self_void(&target);
+        let expected_target_ty = self.target_expected_ty(&target);
         // Evaluate target reference components first (matching JS order).
         let mut target_parts = match &target {
             LeftTarget::Identifier(name) => TargetParts {
@@ -2433,7 +2438,11 @@ impl<'a> super::Transform<'a> {
 
         // Transform right side, preserving order for member targets.
         let (mut right_pre, mut right_val) = self.capture(|ctx| {
-            ctx.transform_expression_with_self_void(right, expected_self_void)
+            ctx.transform_expression_with_context(
+                right,
+                expected_self_void,
+                expected_target_ty.as_ref(),
+            )
         });
         let target_expr = match &mut target_parts.target {
             TargetKind::Identifier(expr) => {
@@ -2524,6 +2533,30 @@ impl<'a> super::Transform<'a> {
         all.extend(stmts);
         all.extend(std::mem::take(&mut self.preceding));
         all
+    }
+
+    fn target_expected_ty(&self, target: &LeftTarget<'a>) -> Option<Ty> {
+        match target {
+            LeftTarget::Identifier(name) => {
+                let ty = self.lookup_type(name);
+                if matches!(ty, Ty::Unknown | Ty::Any) {
+                    None
+                } else {
+                    Some(ty)
+                }
+            }
+            LeftTarget::StaticMember { object, name } => {
+                ty_property_ty(&self.infer_expr_ty(object), name)
+            }
+            LeftTarget::ComputedMember { object, index } => {
+                if let Expression::StringLiteral(s) = index {
+                    ty_property_ty(&self.infer_expr_ty(object), s.value.as_str())
+                } else {
+                    None
+                }
+            }
+            LeftTarget::PrivateField { .. } => None,
+        }
     }
 
     fn target_expected_self_void(&self, target: &LeftTarget<'a>) -> Option<bool> {
@@ -2655,20 +2688,9 @@ impl<'a> super::Transform<'a> {
 
         let op = binary_op.unwrap_or(BinaryOperator::Addition);
         let left_ty = self.infer_expr_ty_from_target(&target);
-        let mut old_temp: Option<String> = None;
-        let left_for_op = if is_postfix_update {
-            let temp = self.temp_name("old");
-            self.add_preceding(stmt_local(temp.clone(), Some(target_expr.clone())));
-            old_temp = Some(temp.clone());
-            Expr::ident(temp)
-        } else if matches!(target, LeftTarget::Identifier(_)) {
-            target_expr.clone()
-        } else {
-            // Cache property value to avoid double read side effects.
-            let temp = self.temp_name("old");
-            self.add_preceding(stmt_local(temp.clone(), Some(target_expr.clone())));
-            Expr::ident(temp)
-        };
+        let old_temp = self.temp_name("old");
+        self.add_preceding(stmt_local(old_temp.clone(), Some(target_expr.clone())));
+        let left_for_op = Expr::ident(old_temp.clone());
 
         let operands = self.build_binary_values(left_for_op, op, left_ty, right_val, &right);
         self.add_preceding_all(right_pre);
@@ -2686,7 +2708,7 @@ impl<'a> super::Transform<'a> {
         let result = if !expression_result {
             Expr::Nil
         } else if is_postfix_update {
-            Expr::ident(old_temp.unwrap_or_else(|| new_temp.clone()))
+            Expr::ident(old_temp)
         } else {
             Expr::ident(new_temp)
         };

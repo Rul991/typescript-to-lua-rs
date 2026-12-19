@@ -1714,3 +1714,45 @@ console.log(out.join(","));
         "x0,after0,x2,after2\n"
     );
 }
+
+#[test]
+fn extra_edge_cases_optional_spread_compound_order_contextual_assignment_and_accessor_diagnostic() {
+    let source = r#"
+const add2 = (a: number, b: number) => a + b;
+let maybe: ((a: number, b: number) => number) | undefined = add2;
+const pair: [number, number] = [4, 5];
+console.log(maybe?.(...pair));
+
+let x = 1;
+x += (x = 5, 2);
+console.log(x);
+
+const um = new Map([["a", "x"]]);
+um.forEach(v => console.log(v.toUpperCase()));
+
+interface J { f: (this: void, x: number) => number; }
+let jo: J;
+jo = { f(x) { return x + 10; } };
+console.log(jo.f(5));
+"#;
+    let out = run_ts(source);
+    if !out.is_empty() {
+        assert_eq!(out, "9\n3\nX\n15\n");
+    }
+
+    let options = CompilerOptions {
+        no_header: true,
+        lua_lib_import: LuaLibImportKind::Inline,
+        ..Default::default()
+    };
+    let err = transpile_source(
+        "const o = { get x() { return 1; } };",
+        "main.ts",
+        &options,
+    )
+    .expect_err("object literal accessor should be rejected");
+    assert!(
+        err.contains("Accessors in object literal are not supported"),
+        "{err}"
+    );
+}

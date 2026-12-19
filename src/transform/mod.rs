@@ -296,6 +296,7 @@ pub struct Transform<'a> {
     pub options: &'a CompilerOptions,
     pub lualib: LuaLib,
     pub comments: Vec<CommentInfo>,
+    pub errors: Vec<String>,
 
     pub is_module: bool,
     pub file_no_self: bool,
@@ -375,6 +376,7 @@ impl<'a> Transform<'a> {
             options,
             lualib: LuaLib::new(),
             comments,
+            errors: Vec::new(),
             is_module: false,
             file_no_self,
             export_equals: false,
@@ -1385,6 +1387,49 @@ impl<'a> Transform<'a> {
                             .get(1)
                             .map(|t| self.parse_ts_type(t, 0))
                             .unwrap_or(Ty::Unknown);
+                    }
+                    if (matches!(key, Ty::Unknown) || matches!(val, Ty::Unknown))
+                        && new
+                            .arguments
+                            .first()
+                            .and_then(|a| a.as_expression())
+                            .is_some_and(|e| matches!(e, Expression::ArrayExpression(_)))
+                    {
+                        if let Some(Expression::ArrayExpression(arr)) =
+                            new.arguments.first().and_then(|a| a.as_expression())
+                        {
+                            for el in &arr.elements {
+                                if let Some(Expression::ArrayExpression(pair)) =
+                                    el.as_expression()
+                                {
+                                    if matches!(key, Ty::Unknown) {
+                                        if let Some(first) =
+                                            pair.elements.first().and_then(|e| e.as_expression())
+                                        {
+                                            let t = self.infer_expr_ty(first);
+                                            if !matches!(t, Ty::Unknown) {
+                                                key = t;
+                                            }
+                                        }
+                                    }
+                                    if matches!(val, Ty::Unknown) {
+                                        if let Some(second) =
+                                            pair.elements.get(1).and_then(|e| e.as_expression())
+                                        {
+                                            let t = self.infer_expr_ty(second);
+                                            if !matches!(t, Ty::Unknown) {
+                                                val = t;
+                                            }
+                                        }
+                                    }
+                                    if !matches!(key, Ty::Unknown)
+                                        && !matches!(val, Ty::Unknown)
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
                     Ty::Map(Box::new(key), Box::new(val))
                 }

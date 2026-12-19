@@ -94,6 +94,9 @@ fn transpile_with_modules_and_globals(
     transformer.module_map = module_map;
     transformer.ambient_globals = ambient_globals;
     let statements = transformer.transform_program(&program);
+    if !transformer.errors.is_empty() {
+        return Err(transformer.errors.join("\n"));
+    }
     let lualib = transformer.lualib;
     let lualib_features: Vec<String> = lualib.features().map(|s| s.to_string()).collect();
 
