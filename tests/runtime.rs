@@ -1397,3 +1397,230 @@ hello("bob");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "hi\tbob\n");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn jsdoc_comments_are_preserved_unless_removed() {
+    let source = r#"
+/** Adds two values. */
+function add(this: void, a: number, b: number) {
+  return a + b;
+}
+/** Class description */
+class C {
+  /** Field description */
+  x: number = 1;
+  /** Method description */
+  m() { return this.x; }
+}
+"#;
+    let options = CompilerOptions {
+        no_header: true,
+        lua_lib_import: LuaLibImportKind::Inline,
+        ..Default::default()
+    };
+    let result = transpile_source(source, "main.ts", &options).expect("transpile failed");
+    assert!(result.code.contains("Adds two values."), "{}", result.code);
+    assert!(result.code.contains("Class description"), "{}", result.code);
+    assert!(result.code.contains("Method description"), "{}", result.code);
+
+    let mut removed = options.clone();
+    removed.remove_comments = true;
+    let result = transpile_source(source, "main.ts", &removed).expect("transpile failed");
+    assert!(!result.code.contains("Adds two values."), "{}", result.code);
+    assert!(!result.code.contains("Class description"), "{}", result.code);
+    assert!(!result.code.contains("Method description"), "{}", result.code);
+}
+
+#[test]
+fn project_import_elision_no_resolve_ambient_const_enum_paths_and_outputs() {
+    let lua = match lua_command() {
+        Some(l) => l,
+        None => return,
+    };
+    let root = PathBuf::from(std::env::temp_dir()).join(format!(
+        "tstl-rs-p5-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let proj = root.join("proj");
+    std::fs::create_dir_all(proj.join("src/lib")).unwrap();
+    std::fs::create_dir_all(proj.join("node_modules/mycfg")).unwrap();
+    std::fs::write(
+        proj.join("tsconfig.json"),
+        r#"{
+  "extends": "mycfg",
+  "compilerOptions": {
+    "rootDir": "src",
+    "paths": { "@lib/*": ["src/lib/*"] },
+    "noResolvePaths": ["native"]
+  },
+  "tstl": { "noHeader": true, "luaLibImport": "inline", "extension": ".luau" },
+  "include": ["src/**/*"]
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("node_modules/mycfg/package.json"),
+        r#"{ "tsconfig": "base.json" }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("node_modules/mycfg/base.json"),
+        r#"{ "compilerOptions": { "outDir": "../../out" } }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("src/values.ts"),
+        "export const DEFAULT_X = 10;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("src/lib/my.util.ts"),
+        "export const two = 2;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("src/enum.ts"),
+        "export const enum CE { A = 1, B = 2 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("src/native.d.ts"),
+        r#"declare module "native" {
+  /** @customName luaMul */
+  export function mul(this: void, a: number, b: number): number;
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("src/dec.ts"),
+        "export function dec(value: any) { return value; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("src/main.ts"),
+        r#"import { DEFAULT_X } from "./values";
+import { two } from "@lib/my.util";
+import { CE } from "./enum";
+import { mul } from "native";
+import { dec } from "./dec";
+/** Adds numbers. */
+function add(this: void, x: number = DEFAULT_X) { return x + two; }
+/** Class description */
+@dec
+class C {
+  /** method description */
+  m() { return mul(3, 4) + CE.A + CE.B; }
+}
+console.log(add(), new C().m());
+"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_tstl");
+    let status = Command::new(bin)
+        .arg("-p")
+        .arg("tsconfig.json")
+        .current_dir(&proj)
+        .output()
+        .expect("failed to run tstl");
+    assert!(
+        status.status.success(),
+        "tstl failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    for rel in [
+        "out/main.luau",
+        "out/lib/my_util.luau",
+        "out/values.luau",
+        "out/enum.luau",
+    ] {
+        assert!(proj.join(rel).is_file(), "missing {}", rel);
+    }
+    let main_code = std::fs::read_to_string(proj.join("out/main.luau")).unwrap();
+    assert!(main_code.contains("require(\"values\")"), "{main_code}");
+    assert!(main_code.contains("require(\"lib.my_util\")"), "{main_code}");
+    assert!(main_code.contains("require(\"native\")"), "{main_code}");
+    assert!(main_code.contains("require(\"dec\")"), "{main_code}");
+    assert!(main_code.contains("luaMul(3, 4)"), "{main_code}");
+    assert!(!main_code.contains("require(\"enum\")"), "{main_code}");
+    assert!(!main_code.contains("CE"), "{main_code}");
+    assert!(main_code.contains("Adds numbers."), "{main_code}");
+    assert!(main_code.contains("Class description"), "{main_code}");
+    assert!(main_code.contains("method description"), "{main_code}");
+
+    std::fs::write(
+        proj.join("out/native.lua"),
+        "return { luaMul = function(a, b) return a * b end }\n",
+    )
+    .unwrap();
+    let out = Command::new(lua)
+        .arg("-e")
+        .arg("package.path = \"./?.luau;./?/init.luau;\" .. package.path")
+        .arg("main.luau")
+        .current_dir(proj.join("out"))
+        .output()
+        .expect("failed to run lua");
+    assert!(
+        out.status.success(),
+        "lua failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "12\t15\n");
+
+    // rootDir without outDir emits relative to the project root.
+    let noroot = root.join("noroot");
+    std::fs::create_dir_all(noroot.join("src")).unwrap();
+    std::fs::write(
+        noroot.join("tsconfig.json"),
+        r#"{ "compilerOptions": { "rootDir": "src" }, "tstl": { "noHeader": true, "luaLibImport": "inline" }, "include": ["src/**/*"] }"#,
+    )
+    .unwrap();
+    std::fs::write(noroot.join("src/main.ts"), "console.log(42);\n").unwrap();
+    let status = Command::new(bin)
+        .arg("-p")
+        .arg("tsconfig.json")
+        .current_dir(&noroot)
+        .output()
+        .expect("failed to run tstl");
+    assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+    assert!(noroot.join("main.lua").is_file());
+    assert!(!noroot.join("src/main.lua").exists());
+
+    // paths without baseUrl resolve relative to the tsconfig directory.
+    let paths_parent = root.join("paths-parent");
+    let paths_proj = paths_parent.join("proj");
+    std::fs::create_dir_all(paths_proj.join("src/lib")).unwrap();
+    std::fs::write(
+        paths_proj.join("tsconfig.json"),
+        r#"{ "compilerOptions": { "paths": { "@lib/*": ["src/lib/*"] }, "outDir": "out" }, "tstl": { "noHeader": true, "luaLibImport": "inline" }, "include": ["src/**/*"] }"#,
+    )
+    .unwrap();
+    std::fs::write(paths_proj.join("src/lib/u.ts"), "export const u = 5;\n").unwrap();
+    std::fs::write(
+        paths_proj.join("src/main.ts"),
+        "import { u } from \"@lib/u\";\nconsole.log(u);\n",
+    )
+    .unwrap();
+    let status = Command::new(bin)
+        .arg("-p")
+        .arg("proj/tsconfig.json")
+        .current_dir(&paths_parent)
+        .output()
+        .expect("failed to run tstl");
+    assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+    let paths_main = paths_proj.join("out/src/main.lua");
+    assert!(paths_main.is_file());
+    let paths_code = std::fs::read_to_string(&paths_main).unwrap();
+    assert!(paths_code.contains("require(\"src.lib.u\")"), "{paths_code}");
+    let out = Command::new(lua)
+        .arg("src/main.lua")
+        .current_dir(paths_proj.join("out"))
+        .output()
+        .expect("failed to run lua");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "5\n");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

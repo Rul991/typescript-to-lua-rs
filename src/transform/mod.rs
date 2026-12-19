@@ -261,6 +261,8 @@ pub struct ModuleInfo {
     pub custom_names: HashMap<String, String>,
     pub types: HashMap<String, Ty>,
     pub export_equals: Option<Ty>,
+    pub const_enums: HashMap<String, HashMap<String, EnumValue>>,
+    pub compile_members_only_enums: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -563,6 +565,104 @@ impl<'a> Transform<'a> {
 
     pub fn node_annotations(&self, node: &impl GetSpan) -> Annotations {
         self.annotations_before(node.span().start)
+    }
+
+    pub fn jsdoc_comment_before(&self, pos: u32) -> Option<Stmt> {
+        if self.options.remove_comments {
+            return None;
+        }
+        let mut chosen_comments: Vec<&CommentInfo> = Vec::new();
+        let mut cursor = pos;
+        loop {
+            let mut found: Option<&CommentInfo> = None;
+            for comment in &self.comments {
+                if comment.end <= cursor && comment.start < pos {
+                    let between = &self.source[comment.end as usize..cursor as usize];
+                    if is_modifier_whitespace(between) {
+                        found = Some(comment);
+                    }
+                }
+            }
+            let chosen = found.filter(|c| {
+                !self.comments.iter().any(|other| {
+                    other.start >= c.end && other.end <= cursor && other.start > c.start
+                })
+            });
+            let Some(comment) = chosen else { break };
+            if self
+                .source
+                .get(comment.start as usize..comment.end as usize)
+                .is_some_and(|raw| raw.starts_with("/**"))
+            {
+                chosen_comments.push(comment);
+            }
+            cursor = comment.start;
+        }
+        if chosen_comments.is_empty() {
+            return None;
+        }
+        chosen_comments.reverse();
+        let mut lines: Vec<String> = Vec::new();
+        for comment in chosen_comments {
+            let raw = self
+                .source
+                .get(comment.start as usize..comment.end as usize)
+                .unwrap_or("");
+            let inner = raw
+                .strip_prefix("/**")
+                .unwrap_or(raw)
+                .strip_suffix("*/")
+                .unwrap_or(raw);
+            let mut block_lines: Vec<String> = Vec::new();
+            for line in inner.lines() {
+                let trimmed = line.trim();
+                let cleaned = if let Some(rest) = trimmed.strip_prefix('*') {
+                    rest.strip_prefix(' ').unwrap_or(rest).trim_end()
+                } else {
+                    trimmed
+                };
+                block_lines.push(cleaned.to_string());
+            }
+            while block_lines
+                .first()
+                .is_some_and(|line| line.trim().is_empty())
+            {
+                block_lines.remove(0);
+            }
+            while block_lines
+                .last()
+                .is_some_and(|line| line.trim().is_empty())
+            {
+                block_lines.pop();
+            }
+            lines.extend(block_lines);
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        let mut rendered: Vec<String> = Vec::new();
+        if let Some(first) = lines.first() {
+            if first.trim_start().starts_with('@') {
+                rendered.push("---".to_string());
+                for line in &lines {
+                    if line.trim().is_empty() {
+                        rendered.push("--".to_string());
+                    } else {
+                        rendered.push(format!("-- {}", line.trim()));
+                    }
+                }
+            } else {
+                rendered.push(format!("--- {}", first.trim()));
+                for line in lines.iter().skip(1) {
+                    if line.trim().is_empty() {
+                        rendered.push("--".to_string());
+                    } else {
+                        rendered.push(format!("-- {}", line.trim()));
+                    }
+                }
+            }
+        }
+        Some(Stmt::Comment(rendered.join("\n")))
     }
 
     // ----- lualib -----

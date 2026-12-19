@@ -21,7 +21,10 @@ impl<'a> super::Transform<'a> {
         class: &'a Class<'a>,
         _export: Option<Expr>,
     ) -> Vec<Stmt> {
-        let (stmts, _) = self.transform_class_common(class, false);
+        let (mut stmts, _) = self.transform_class_common(class, false);
+        if let Some(comment) = self.jsdoc_comment_before(class.span.start) {
+            stmts.insert(0, comment);
+        }
         stmts
     }
 
@@ -440,6 +443,9 @@ impl<'a> super::Transform<'a> {
                         .items
                         .iter()
                         .any(|p| !p.decorators.is_empty());
+                if let Some(comment) = self.jsdoc_comment_before(m.span.start) {
+                    out.push(comment);
+                }
                 if self.options.experimental_decorators && has_decorators {
                     out.push(Stmt::Assign {
                         targets: vec![Expr::index(target_base.clone(), key.clone())],
@@ -836,6 +842,9 @@ impl<'a> super::Transform<'a> {
         let members_only = self.compile_members_only_enums.contains(&name);
         let binding = self.lookup_var(&name).cloned();
         let mut out: Vec<Stmt> = Vec::new();
+        if let Some(comment) = self.jsdoc_comment_before(decl.span.start) {
+            out.push(comment);
+        }
 
         let enum_ref = if members_only {
             Expr::Nil
@@ -989,6 +998,9 @@ impl<'a> super::Transform<'a> {
         };
 
         let mut out: Vec<Stmt> = Vec::new();
+        if let Some(comment) = self.jsdoc_comment_before(module.span.start) {
+            out.push(comment);
+        }
         let binding = self.lookup_var(&name).cloned();
         let export_ref = binding.as_ref().and_then(|info| info.export_ref.clone());
         let lua_name = self.lua_decl_name(&name);
@@ -1161,12 +1173,20 @@ impl<'a> super::Transform<'a> {
                         continue;
                     }
                     let local = s.local.name.to_string();
-                    if !self.used_import_names.contains(&local) {
-                        continue;
-                    }
                     let imported = module_export_name_ident(&s.imported)
                         .unwrap_or(local.as_str())
                         .to_string();
+                    if let Some(info) = &module_exports {
+                        if let Some(values) = info.const_enums.get(&imported) {
+                            if !self.options.preserve_const_enums {
+                                self.const_enums.insert(local.clone(), values.clone());
+                                continue;
+                            }
+                        }
+                    }
+                    if !self.used_import_names.contains(&local) {
+                        continue;
+                    }
                     let unaliased = imported == local;
                     bindings.push((local, imported, unaliased));
                     need_module_temp = true;

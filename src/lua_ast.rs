@@ -46,6 +46,8 @@ pub enum Stmt {
     Break,
     Continue,
     Expr(Expr),
+    /// A pre-rendered comment block (each line includes its `--` prefix).
+    Comment(String),
 }
 
 #[derive(Debug, Clone)]

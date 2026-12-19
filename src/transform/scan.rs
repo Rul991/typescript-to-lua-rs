@@ -109,6 +109,7 @@ fn visit_stmt<'a>(stmt: &Statement<'a>, out: &mut HashSet<String>) {
         }
         Statement::VariableDeclaration(v) => visit_var_decl(v, out),
         Statement::FunctionDeclaration(f) => {
+            visit_formal_parameters(&f.params, out);
             if let Some(body) = &f.body {
                 for s in &body.statements {
                     visit_stmt(s, out);
@@ -135,6 +136,7 @@ fn visit_stmt<'a>(stmt: &Statement<'a>, out: &mut HashSet<String>) {
         Statement::ExportAllDeclaration(_) => {}
         Statement::ExportDefaultDeclaration(e) => match &e.declaration {
             ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                visit_formal_parameters(&f.params, out);
                 if let Some(body) = &f.body {
                     for s in &body.statements {
                         visit_stmt(s, out);
@@ -170,6 +172,7 @@ fn visit_decl<'a>(decl: &Declaration<'a>, out: &mut HashSet<String>) {
     match decl {
         Declaration::VariableDeclaration(v) => visit_var_decl(v, out),
         Declaration::FunctionDeclaration(f) => {
+            visit_formal_parameters(&f.params, out);
             if let Some(body) = &f.body {
                 for s in &body.statements {
                     visit_stmt(s, out);
@@ -234,6 +237,22 @@ fn visit_for_left<'a>(left: &ForStatementLeft<'a>, out: &mut HashSet<String>) {
     }
 }
 
+fn visit_decorators<'a>(decorators: &'a [Decorator<'a>], out: &mut HashSet<String>) {
+    for decorator in decorators {
+        visit_expr(&decorator.expression, out);
+    }
+}
+
+fn visit_formal_parameters<'a>(params: &FormalParameters<'a>, out: &mut HashSet<String>) {
+    for param in &params.items {
+        visit_decorators(&param.decorators, out);
+        visit_binding_pattern(&param.pattern, out);
+    }
+    if let Some(rest) = &params.rest {
+        visit_binding_pattern(&rest.argument, out);
+    }
+}
+
 fn visit_binding_pattern<'a>(pattern: &BindingPattern<'a>, out: &mut HashSet<String>) {
     match &pattern.kind {
         BindingPatternKind::BindingIdentifier(_) => {}
@@ -272,12 +291,15 @@ fn visit_property_key<'a>(key: &PropertyKey<'a>, computed: bool, out: &mut HashS
 }
 
 fn visit_class<'a>(class: &Class<'a>, out: &mut HashSet<String>) {
+    visit_decorators(&class.decorators, out);
     if let Some(super_class) = &class.super_class {
         visit_expr(super_class, out);
     }
     for elem in &class.body.body {
         match elem {
             ClassElement::MethodDefinition(m) => {
+                visit_decorators(&m.decorators, out);
+                visit_formal_parameters(&m.value.params, out);
                 if m.computed {
                     if let Some(expr) = m.key.as_expression() {
                         visit_expr(expr, out);
@@ -290,6 +312,7 @@ fn visit_class<'a>(class: &Class<'a>, out: &mut HashSet<String>) {
                 }
             }
             ClassElement::PropertyDefinition(p) => {
+                visit_decorators(&p.decorators, out);
                 if p.computed {
                     if let Some(expr) = p.key.as_expression() {
                         visit_expr(expr, out);
@@ -300,6 +323,7 @@ fn visit_class<'a>(class: &Class<'a>, out: &mut HashSet<String>) {
                 }
             }
             ClassElement::AccessorProperty(p) => {
+                visit_decorators(&p.decorators, out);
                 if p.computed {
                     if let Some(expr) = p.key.as_expression() {
                         visit_expr(expr, out);
@@ -414,11 +438,13 @@ fn visit_expr<'a>(expr: &Expression<'a>, out: &mut HashSet<String>) {
             }
         }
         Expression::ArrowFunctionExpression(f) => {
+            visit_formal_parameters(&f.params, out);
             for s in &f.body.statements {
                 visit_stmt(s, out);
             }
         }
         Expression::FunctionExpression(f) => {
+            visit_formal_parameters(&f.params, out);
             if let Some(body) = &f.body {
                 for s in &body.statements {
                     visit_stmt(s, out);

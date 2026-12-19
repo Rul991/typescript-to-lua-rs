@@ -69,10 +69,12 @@ impl LuaPrinter {
             if i + 1 < statements.len() {
                 self.line();
             }
-            prev_may_need_semi = matches!(
-                stmt,
-                Stmt::Local { .. } | Stmt::Assign { .. } | Stmt::Expr(_)
-            );
+            if !matches!(stmt, Stmt::Comment(_)) {
+                prev_may_need_semi = matches!(
+                    stmt,
+                    Stmt::Local { .. } | Stmt::Assign { .. } | Stmt::Expr(_)
+                );
+            }
         }
     }
 
@@ -235,6 +237,15 @@ impl LuaPrinter {
             Stmt::Expr(expr) => {
                 self.write_indent();
                 self.print_expr(expr);
+            }
+            Stmt::Comment(text) => {
+                for (i, text_line) in text.split('\n').enumerate() {
+                    if i > 0 {
+                        self.line();
+                    }
+                    self.write_indent();
+                    self.out.push_str(text_line);
+                }
             }
         }
     }

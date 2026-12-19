@@ -153,6 +153,7 @@ pub fn build_project_index(files: &[(PathBuf, String)], options: &CompilerOption
     let root = options
         .root_dir
         .clone()
+        .or_else(|| options.config_dir.clone())
         .unwrap_or_else(|| PathBuf::from("."));
     for (path, source) in files {
         let allocator = Allocator::default();
@@ -257,6 +258,9 @@ fn compute_require_path(target: &Path, root: &Path) -> Option<String> {
             break;
         }
     }
+    for part in &mut parts {
+        *part = part.replace('.', "_");
+    }
     Some(parts.join("."))
 }
 
@@ -288,6 +292,7 @@ fn resolve_with_paths(spec: &str, options: &CompilerOptions) -> Option<(PathBuf,
     let base = options
         .base_url
         .clone()
+        .or_else(|| options.config_dir.clone())
         .or_else(|| options.root_dir.clone());
     if !options.paths.is_empty() {
         let base_dir = base.clone().unwrap_or_else(|| PathBuf::from("."));
@@ -346,11 +351,12 @@ fn build_module_map(
             .iter()
             .any(|pat| crate::config::glob_match(pat, spec) || pat == spec);
         if no_resolve {
+            let exports = project.external_modules.get(spec).cloned();
             map.insert(
                 spec.clone(),
                 ResolvedModule {
                     require_path: spec.clone(),
-                    exports: None,
+                    exports,
                 },
             );
             continue;

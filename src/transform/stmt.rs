@@ -291,6 +291,8 @@ impl<'a> super::Transform<'a> {
         }
         self.pop_scope();
         info.types = self.type_aliases.clone();
+        info.const_enums = self.const_enums.clone();
+        info.compile_members_only_enums = self.compile_members_only_enums.clone();
         info
     }
 
@@ -413,6 +415,31 @@ impl<'a> super::Transform<'a> {
                 },
                 _ => {}
             }
+        }
+
+        // Imported const enums from other project files.
+        let imported_const_enums: Vec<(String, HashMap<String, EnumValue>)> = self
+            .module_map
+            .values()
+            .filter_map(|module| module.exports.as_ref())
+            .flat_map(|exports| {
+                exports
+                    .const_enums
+                    .iter()
+                    .map(|(name, values)| (name.clone(), values.clone()))
+            })
+            .collect();
+        let imported_members_only: Vec<String> = self
+            .module_map
+            .values()
+            .filter_map(|module| module.exports.as_ref())
+            .flat_map(|exports| exports.compile_members_only_enums.iter().cloned())
+            .collect();
+        for (name, values) in imported_const_enums {
+            self.const_enums.entry(name).or_insert(values);
+        }
+        for name in imported_members_only {
+            self.compile_members_only_enums.insert(name);
         }
 
         // Annotations on enums (compileMembersOnly / const enums).
@@ -1688,6 +1715,9 @@ impl<'a> super::Transform<'a> {
             return Vec::new();
         }
         let mut out: Vec<Stmt> = Vec::new();
+        if let Some(comment) = self.jsdoc_comment_before(decl.span.start) {
+            out.push(comment);
+        }
         for d in &decl.declarations {
             self.transform_variable_declarator(d, decl.kind, &mut out);
         }
@@ -2104,6 +2134,7 @@ impl<'a> super::Transform<'a> {
             return Vec::new();
         };
         let name = id.name.to_string();
+        let comment = self.jsdoc_comment_before(f.span.start);
         let target = if let Some(export) = export_key {
             let table = self
                 .current_export_target()
@@ -2120,10 +2151,15 @@ impl<'a> super::Transform<'a> {
         } else {
             Expr::ident(self.safe_name(&name))
         };
-        vec![Stmt::Assign {
+        let mut out = Vec::new();
+        if let Some(comment) = comment {
+            out.push(comment);
+        }
+        out.push(Stmt::Assign {
             targets: vec![target],
             values: vec![expr],
-        }]
+        });
+        out
     }
 
     #[allow(clippy::too_many_arguments)]

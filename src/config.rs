@@ -98,6 +98,9 @@ pub struct CompilerOptions {
     pub no_resolution: bool,
     pub experimental_decorators: bool,
     pub base_url: Option<PathBuf>,
+    /// Directory containing the tsconfig (if any), used as the default base
+    /// for `paths` and output path resolution.
+    pub config_dir: Option<PathBuf>,
     pub paths: HashMap<String, Vec<String>>,
     pub no_resolve_paths: Vec<String>,
     pub source_root: Option<String>,
@@ -129,6 +132,7 @@ impl Default for CompilerOptions {
             no_resolution: false,
             experimental_decorators: false,
             base_url: None,
+            config_dir: None,
             paths: HashMap::new(),
             no_resolve_paths: Vec::new(),
             source_root: None,

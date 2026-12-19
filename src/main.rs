@@ -154,6 +154,8 @@ fn main() {
         }
     }
 
+    options.config_dir = project_root.clone();
+
     if input_files.is_empty() {
         // Default: all .ts files in the current directory (excluding node_modules/outDir).
         let mut opts = options.clone();
@@ -239,8 +241,12 @@ fn main() {
     let root_dir = options
         .root_dir
         .clone()
-        .or(project_root)
+        .or_else(|| project_root.clone())
         .unwrap_or_else(|| common_parent(&input_files));
+    let emit_base = options
+        .out_dir
+        .clone()
+        .unwrap_or_else(|| project_root.clone().unwrap_or_else(|| root_dir.clone()));
 
     let mut had_error = false;
     let mut perf = Performance::new(options.measure_performance);
@@ -283,7 +289,6 @@ fn main() {
     perf.add_duration("createProgram", create_program_start.elapsed());
 
     let mut used_lualib_features = std::collections::BTreeSet::new();
-    let mut first_output_dir: Option<std::path::PathBuf> = None;
     let mut emitted_files: Vec<std::path::PathBuf> = Vec::new();
     for (file, source) in &file_sources {
         if file.to_string_lossy().ends_with(".d.ts") {
@@ -298,12 +303,14 @@ fn main() {
         match transpiled {
             Ok(result) => {
                 let emit_start = std::time::Instant::now();
-                let out_path = output_path(file, &root_dir, options.out_dir.as_deref());
+                let out_path = output_path(
+                    file,
+                    &root_dir,
+                    &emit_base,
+                    options.extension.as_deref(),
+                );
                 if let Some(parent) = out_path.parent() {
                     let _ = std::fs::create_dir_all(parent);
-                    if first_output_dir.is_none() {
-                        first_output_dir = Some(parent.to_path_buf());
-                    }
                 }
                 if let Err(e) = std::fs::write(&out_path, result.code) {
                     eprintln!("error: cannot write {}: {e}", out_path.display());
@@ -331,8 +338,7 @@ fn main() {
         let dir = options
             .out_dir
             .clone()
-            .or(first_output_dir)
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
+            .unwrap_or_else(|| emit_base.clone());
         let _ = std::fs::create_dir_all(&dir);
         let bundle = match options.lua_lib_import {
             LuaLibImportKind::RequireMinimal => {
@@ -416,22 +422,46 @@ fn find_tsconfig(start: &std::path::Path) -> Option<std::path::PathBuf> {
 fn output_path(
     input: &std::path::Path,
     root_dir: &std::path::Path,
-    out_dir: Option<&std::path::Path>,
+    out_dir: &std::path::Path,
+    extension: Option<&str>,
 ) -> std::path::PathBuf {
     let rel = input
         .strip_prefix(root_dir)
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|_| std::path::PathBuf::from(input.file_name().unwrap_or_default()));
-    let mut out = rel.clone();
-    out.set_extension("lua");
-    match out_dir {
-        Some(dir) => dir.join(out),
-        None => {
-            let mut p = input.to_path_buf();
-            p.set_extension("lua");
-            p
+    let mut parts: Vec<String> = Vec::new();
+    for comp in rel.components() {
+        if let std::path::Component::Normal(s) = comp {
+            parts.push(s.to_string_lossy().to_string());
         }
     }
+    if parts.is_empty() {
+        parts.push("output".to_string());
+    }
+    let last = parts.len() - 1;
+    let stripped = trim_source_extension(&parts[last]).to_string();
+    parts[last] = stripped;
+    for part in &mut parts {
+        *part = part.replace('.', "_");
+    }
+    let ext_raw = extension.unwrap_or("lua").trim();
+    let ext = ext_raw.strip_prefix('.').unwrap_or(ext_raw);
+    let ext = if ext.is_empty() { "lua" } else { ext };
+    parts[last] = format!("{}.{}", parts[last], ext);
+    let mut out = out_dir.to_path_buf();
+    for part in parts {
+        out.push(part);
+    }
+    out
+}
+
+fn trim_source_extension(name: &str) -> &str {
+    for ext in [".d.ts", ".tsx", ".ts", ".mts", ".cts"] {
+        if let Some(stripped) = name.strip_suffix(ext) {
+            return stripped;
+        }
+    }
+    name
 }
 
 fn common_parent(files: &[std::path::PathBuf]) -> std::path::PathBuf {
@@ -638,6 +668,22 @@ fn resolve_extends_spec(
             candidates.push(std::path::PathBuf::from(os));
         }
         candidates.push(base.join("tsconfig.json"));
+        if base.is_dir() {
+            let pkg = base.join("package.json");
+            if let Ok(text) = std::fs::read_to_string(&pkg) {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(tsconfig) = json.get("tsconfig").and_then(|v| v.as_str()) {
+                        let target = base.join(tsconfig);
+                        candidates.insert(0, target.clone());
+                        if target.extension().is_none() {
+                            let mut os = target.as_os_str().to_os_string();
+                            os.push(".json");
+                            candidates.insert(0, std::path::PathBuf::from(os));
+                        }
+                    }
+                }
+            }
+        }
         for c in candidates {
             if c.is_file() {
                 return Some(std::fs::canonicalize(&c).unwrap_or(c));
