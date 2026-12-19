@@ -1,6 +1,6 @@
 [package]
 name = "tstl-rs"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "A Rust implementation of TypeScriptToLua: a TypeScript to Lua transpiler"
 license = "MIT"
