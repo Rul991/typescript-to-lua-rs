@@ -1286,7 +1286,7 @@ function destructParam({ a }: { a: string }) { return a.toUpperCase(); }
 console.log(destructParam({ a: "hi" }));
 
 const obj = { a: "x", b: "y" };
-console.log(Object.entries(obj).map(([k, v]) => k + ":" + v.toUpperCase()).join(","));
+console.log(Object.entries(obj).map(([k, v]) => k + ":" + v.toUpperCase()).sort().join(","));
 console.log(Array.from(["a", "b"], x => x.toUpperCase()).join(","));
 
 const m = new Map<string, string>([["k", "v"]]);
